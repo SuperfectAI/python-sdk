@@ -1,0 +1,63 @@
+import time
+import datetime
+import contextvars
+from dataclasses import dataclass
+from typing import Optional
+
+from bson import ObjectId
+
+from superfect.errors import SetupError
+
+
+@dataclass(frozen=True)
+class Context:
+    kind: str
+    name: str
+    viewer: Optional[ObjectId]
+    privilege: str
+    request_id: str
+    now: datetime.datetime
+    deadline: float
+    token: str
+    event_id: Optional[str] = None
+    depth: int = 1
+
+    @property
+    def signed_in(self) -> bool:
+        return self.viewer is not None
+
+    @property
+    def system(self) -> bool:
+        return self.privilege == "system"
+
+    def remaining(self) -> float:
+        return max(0.0, self.deadline - time.time())
+
+    @classmethod
+    def from_wire(cls, data: dict) -> "Context":
+        viewer = data.get("viewer")
+        return cls(
+            kind=data["kind"], name=data["name"],
+            viewer=viewer if isinstance(viewer, ObjectId) else (ObjectId(viewer) if viewer else None),
+            privilege=data.get("privilege", "user"), request_id=data.get("request_id", ""),
+            now=data["now"], deadline=float(data["deadline"]), token=data["token"],
+            event_id=data.get("event_id"), depth=int(data.get("depth", 1)),
+        )
+
+
+_current: contextvars.ContextVar = contextvars.ContextVar("superfect_context")
+
+
+def ctx() -> Context:
+    found = _current.get(None)
+    if found is None:
+        raise SetupError("ctx() only works while the runtime is running one of your functions")
+    return found
+
+
+def activate(context: Context) -> contextvars.Token:
+    return _current.set(context)
+
+
+def reset(token: contextvars.Token) -> None:
+    _current.reset(token)

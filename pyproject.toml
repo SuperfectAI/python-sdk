@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "superfect"
+version = "0.1.0"
+description = "Write app logic for the Superfect runtime"
+requires-python = ">=3.11"
+dependencies = [
+    "Flask==3.1.3",
+    "flask-sock==0.7.0",
+    "simple-websocket==1.1.0",
+    "msgpack==1.1.0",
+    "gunicorn==25.3.0",
+    "requests==2.33.1",
+    "pymongo==4.16.0",
+]
+
+[tool.setuptools]
+packages = ["superfect"]
+
+[tool.setuptools.package-data]
+superfect = ["py.typed"]

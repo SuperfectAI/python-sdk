@@ -1,0 +1,24 @@
+FROM python:3.12-alpine
+
+RUN addgroup -g 1000 app && adduser -u 1000 -G app -D app
+
+COPY pyproject.toml /opt/superfect/sdk/
+COPY superfect/ /opt/superfect/sdk/superfect/
+RUN pip install --no-cache-dir /opt/superfect/sdk
+
+COPY --from=project . /opt/project
+RUN if [ -f /opt/project/requirements.txt ]; then pip install --no-cache-dir -r /opt/project/requirements.txt; fi
+RUN python -m superfect.runner manifest --functions /opt/project/functions > /opt/superfect/manifest.json
+
+ENV SF_FUNCTIONS_DIR=/opt/project/functions \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+USER app
+EXPOSE 8080
+
+HEALTHCHECK --interval=5s --timeout=3s --start-period=5s --retries=10 \
+    CMD wget -q -O /dev/null http://127.0.0.1:8080/health || exit 1
+
+CMD ["gunicorn", "--bind", "0.0.0.0:8080", "--worker-class", "gthread", "--workers", "2", "--threads", "16", \
+     "--timeout", "60", "--worker-tmp-dir", "/tmp", "superfect.runner:app"]

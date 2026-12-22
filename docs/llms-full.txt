@@ -1,0 +1,1179 @@
+# Superfect: the complete guide
+
+> Everything you need to build an app on Superfect, in one file: the project format, the Python SDK, the HTTP API your frontend calls, the limits your code runs under, how to test, and how to update a live app. Read it top to bottom once; later, search it for the decorator, field key, endpoint or error reason you need.
+
+How to read this file:
+
+- Part 1 is the overview and the rules that always apply. Part 2 is the workflow, a "which piece to use" table, a checklist and common mistakes. Parts 3 onwards are the reference.
+- Cross-references look like (see "Functions › channel"): the part title, then the section heading.
+- Everything here is the whole contract. Anything not described here isn't available to your app: don't guess endpoints, options or file names.
+
+Contents:
+
+1. Overview
+2. Building an app
+3. Project files
+4. Functions
+5. Data
+6. Services
+7. Where your code runs
+8. Errors
+9. HTTP API
+10. Trying the app out
+11. Worked example: a plant-watering app
+
+## Part 1: Overview
+
+Superfect runs your app's backend for you: sign-in, data, access rules, uploads, email, notifications, push, realtime, jobs and deployment. You describe the app as data (YAML) and write only the business logic, in Python, with the `superfect` SDK. You never write servers, database code, auth or security checks.
+
+### How a project is laid out
+
+```
+superfect.yaml          app name, features, settings, secrets, outside hosts, groups (audiences)
+resources/<name>.yaml   one file per kind of record: fields, who can see and change them
+functions/<module>.py   your Python: routes, hooks, jobs, tasks, channels, game rooms (uses `superfect`)
+emails/<name>.html      email templates (Jinja, extend "_layout.html")
+migrations/NNNN_*.yaml  data changes for a live app: rename, add_default, backfill, copy, drop
+requirements.txt        extra Python packages for functions/ (optional)
+web/                    the frontend: a static site with a package.json (optional)
+```
+
+### Rules that always apply
+
+- Features are off until you turn them on in superfect.yaml. Turn on only what the app uses: sign-in, notifications, realtime and so on.
+- Everything is private until you open it up: a resource's records and fields are visible only to their owner unless `access` says otherwise.
+- Every record has an owner (`user_id`), set by the platform to the signed-in person who created it.
+- Data access in functions runs as the person making the request (the viewer). They see and change exactly what the public API would let them. Use `privilege="system"` only when a function truly must read or write beyond that; it is logged.
+- Never store passwords, tokens or card numbers in resources. Sign-in is built in.
+- Fields other people can read must have `maxlength` (strings, lists).
+- Fields only the server may change use `write: system`.
+- A route must declare its `response` schema; a reply that doesn't match fails with 502.
+- Raise `superfect.errors.*` to refuse a request; any other exception becomes a 500.
+- The app may already be live with people using it. Don't remove or rename fields, routes or route inputs, and don't tighten field rules, without a migration (see "Project files › Updating a live app"). The platform holds back an update that would break existing data or older versions and says what to change.
+- The frontend sends `X-Release` on every request (see "HTTP API › Releases").
+- Functions can't reach the database or the internet directly. Use the SDK. Outside hosts must be listed under `egress` in superfect.yaml.
+- Keep no state in memory between calls and do nothing at import time (see "Where your code runs").
+
+## Part 2: Building an app
+
+How to go from an idea to a working Superfect app, which piece to use for what, and what to check before you finish.
+
+### Workflow
+
+1. **Decide what the app needs.** List the kinds of records (plants, posts, games), who may see and change each field, and what has to happen automatically (emails, reminders, live updates).
+2. **Write `superfect.yaml`.** Turn on only the features the app uses. A site with no sign-in needs no features at all.
+3. **Write one `resources/<name>.yaml` per kind of record.** Most apps are mostly declarations: the platform already provides create, read, update, delete, validation, ownership, access rules, uploads and account deletion for every resource.
+4. **Add `functions/*.py` only for what declarations can't express:** custom endpoints, rules that check other records, side effects, scheduled work, live channels, real-time game rooms.
+5. **Build the frontend against the HTTP API:** sign-in, your resources, your routes, the realtime websocket. Send `X-Release` on every request.
+6. **Try it out in dev or preview:** make two test users, check that each sees only what they should, move the clock to test anything time-based, and run jobs on demand.
+7. **Deploy.** The platform validates the project, runs a security check, writes a privacy summary for the app's owner, and (for a live app) checks that the update won't break existing data or people on older versions. Fix whatever it reports and deploy again.
+
+### Which piece to use
+
+| you want to | use |
+|---|---|
+| store records that belong to people | a resource |
+| show a field to everyone, or to signed-in people | `read: public` or `read: signed_in` on the field |
+| let the owner choose who sees a record or a field | `{choices: [...], default: ...}` on `document` or `read` |
+| share with a group such as followers, friends or members | an `audiences` entry, then use its name in `read` or `document` |
+| hide everything from blocked people | `deny: [blocked]` with a `blocked` audience |
+| show other people's records | `shared_views: true` and the `/view` and `/views` endpoints |
+| a value people must not set themselves (counters, scores, status) | `write: system`, changed by a `privilege="system"` function |
+| an endpoint that does more than save a record | `@route` |
+| check or adjust a write before it's saved | a `before_insert` / `before_update` / `before_delete` hook |
+| do something after a write (notify, update a counter) | an `after_*` hook |
+| something on a schedule | `@job` with a cron |
+| slow or delayed work | `@task` and `tasks.enqueue` |
+| a value read, changed and written back safely | `db.<resource>.mutate` |
+| something that must exist only once (an invite code, a daily entry) | a unique index and `insert_once` |
+| hand work to exactly one worker | `claim` |
+| live updates in the browser | a `channel`, `realtime.publish`, or `realtime.push_to_user` |
+| who's online | `presence=True` on the channel |
+| positions or cursors sent many times a second | a channel with `rate=`, `ack=False` and `volatile=True` |
+| a real-time game where the server decides what happens | a `@room` |
+| start a match from your code (matchmaking) | `rooms.create`, then send the players its name |
+| an in-app notification, with push and email digests | `users.notify`, with the `notifications` feature (plus `push` or `digests`) |
+| an email to a person | an `emails/<name>.html` template and `mail.send` |
+| file uploads | a `type: media` field |
+| call an outside service | list its host under `egress`, its key under `secrets`, then `requests` and `secrets.get` |
+| a setting that differs per environment | `config` in superfect.yaml and `config.get` |
+| rename, remove or tighten a field on a live app | a migration in `migrations/` |
+
+### The frontend
+
+- Sign in with `/auth/login` or `/auth/signup` (or Google), keep the `access_token` and `refresh_token`, and send `Authorization: Bearer <access_token>`. Refresh before the access token expires (15 minutes).
+- Build the pages for email links and the end of Google sign-in: `/verify-email`, `/password-reset`, `/auth/callback`, `/settings/notifications`.
+- To change or delete a record, send the `_etag` you read as `If-Match`. A 412 or `changed` error means someone else changed it first: read it again.
+- Send `X-Release` on every request. Reload when the response's `X-Release` differs and it won't interrupt the person, when the websocket sends `{op: "release"}`, and immediately on `426 update_required`.
+- Show `_error.message` to people, and use `_error.reason` and `_issues` in code.
+- On the websocket: authenticate first, join channels or a room, match replies by `ref`, and reconnect and join again when the socket closes.
+
+### Multiplayer games
+
+There are two tools, and most games use both:
+
+- **Rooms** (see "Functions › @room") run your game on the server. A room keeps the match's state in memory, runs your `tick(dt)` up to 30 times a second, applies every player's inputs and sends each player a snapshot of what they may see. The server decides what happens, so players can't cheat by claiming hits, positions or scores.
+- **Channels** (see "Functions › channel") relay messages between players: chat, lobbies, presence, emotes, and anything cosmetic.
+
+Use a room for anything that matters in a real-time game: movement, hits, damage, pickups, timers, the score and the winner. Use channels around it: the lobby, chat, who's online, invitations.
+
+How to build a real-time match:
+
+- **Matchmaking:** a `matches` resource for the lobby. When a match is ready, a route calls `rooms.create("duel", {...}, id=match_id)` and tells the players with `realtime.push_to_user`; they join `duel:<match id>`. With `authorize="can_read:matches"`, only people who can read that match get in.
+- **Inputs, not results:** the browser sends what the player pressed (`{turn: -1, thrust: true, fire: false}`), up to `input_rate` times a second, each with a `seq` that counts up. Your `on_input` records it and `tick` moves everything. Never accept positions or hits from the browser.
+- **Client-side prediction:** apply your own inputs straight away so controls feel instant. Each snapshot carries `ack`, the last `seq` the server applied for you. On a snapshot, take the server's state for your player, then replay your inputs with a higher `seq` on top. Small differences disappear; cheating doesn't work.
+- **Other players:** draw them about 100 ms in the past, interpolating between the last two snapshots, so they move smoothly between ticks.
+- **Hidden information:** `snapshot(player)` returns only what that player may see (their own hand, enemies in sight). Everything else stays on the server.
+- **Saving results:** in `on_end`, write the winner and scores with `db` (a `privilege="system"` room can update `write: system` fields), or `tasks.enqueue` slower work. Don't call `db` in `tick`: it runs many times a second and must stay fast.
+- **Fast cosmetic streams:** for things that don't need the server to decide (cursors, a spectator camera, emotes), a channel with `rate=30, ack=False, volatile=True` is cheaper than a room.
+
+Rooms suit real-time games with up to 64 players per match: arena and io-style games, racing, sailing and naval battles, sports, top-down shooters, co-op games. Turn-based, board and card games work either way; a room is simplest when the rules are complex.
+
+What isn't available: ticks faster than 30 a second, more than 64 players in a room, UDP, and peer-to-peer connections. Everything travels over the websocket in order, so twitch shooters that need hit registration within a few milliseconds over unreliable networks aren't a good fit.
+
+### Checklist before you finish
+
+- Every feature the app uses is turned on, and none it doesn't use.
+- Every resource field has the narrowest `read` that works. Private things (notes, email-like data, scores used for moderation) are `owner` or `none`.
+- Fields other people can read have `maxlength` (strings and lists).
+- Values people must not set are `write: system`.
+- Every `@route` has a `response` schema, the right `auth`, and a `rate` if it is public or does something costly.
+- `privilege="system"` is used only where it's needed, and those functions check `ctx().viewer` themselves.
+- `after_*` hooks, tasks and jobs are safe to run twice.
+- Every outside host is under `egress` and every key under `secrets`; nothing secret is in code, config or logs.
+- `on_user_delete` is right for each resource, with `also:` for fields that point at other people.
+- For a live app: renames, removals and tighter rules come with migrations, and old routes stay until older versions are gone.
+- You tried the app with two test users and as a signed-out visitor.
+
+### Common mistakes
+
+- **Writing a route for plain create, read, update or delete.** The resource already provides it, with access rules. Add a route only for something more.
+- **Using `privilege="system"` to get around an access rule.** Change the rule instead, or check the viewer yourself and keep the system function small.
+- **Trusting input in a system route.** Check that the viewer owns or may use what they name.
+- **Keeping state in a module-level variable.** It isn't shared between calls and can vanish. Use a resource.
+- **Calling `db`, `secrets`, `config` or the network at import time.** The build fails. Do it inside functions.
+- **Using `datetime.now()`.** Use `ctx().now` so test clocks work.
+- **Reading, changing and writing back without `mutate`.** Two people at once lose an update.
+- **Removing or renaming a field or route on a live app in one step.** Add a migration, and keep old routes until older versions are gone.
+- **Making a field public without `maxlength`.** The project is refused.
+- **Returning fields not in the `response` schema.** The request fails with 502.
+- **Expecting an exception message to reach the person.** Only `superfect.errors.*` reach them; anything else is a 500.
+
+## Part 3: Project files
+
+### superfect.yaml
+
+```yaml
+runtime: 1                      # required; written by the tooling, don't change it
+name: Pocket Garden             # shown in emails and the API docs
+features:                       # everything is off unless turned on here
+  password_auth: true
+  notifications: true
+  realtime: true
+config:                         # typed settings, set per environment as APP_<NAME>
+  MAX_PLANTS: {type: integer, default: 50}
+  WELCOME_TEXT: {type: string, default: Hello}
+  REGION: {type: string, required: true}
+secrets: [STRIPE_KEY]           # names only; values are set in the Superfect dashboard
+egress: [api.stripe.com]        # outside hosts your functions may call; *.example.com allows its subdomains
+users:
+  username: random              # random (default) or from_name
+  fields:                       # extra profile fields on every user
+    bio: {type: string, maxlength: 160, read: public}
+email_theme:
+  brand_color: "#2f855a"
+  logo_url: https://example.com/logo.png
+  footer: Pocket Garden, 1 Leaf Lane
+audiences:                      # groups of people, used in read rules
+  followers:
+    description: people who follow the owner
+    from: follows
+    where: {user_id: $viewer}
+    owners: followed_user_id
+  blocked:
+    description: people the owner has blocked
+    from: blocks
+    where: {blocked_user_id: $viewer}
+    owners: user_id
+```
+
+#### features
+
+Every feature is off until you turn it on, so a site only runs what it uses. A project with no features, resources or functions is a static site and gets no backend at all.
+
+| feature | what it gives you |
+|---|---|
+| `password_auth` | sign-up, login and password reset with email and password |
+| `google_auth` | sign in with Google |
+| `email_verify` | email address verification (on automatically with `password_auth`) |
+| `users_api` | profile endpoints and profile pictures (on automatically with any sign-in) |
+| `settings_api` | per-user settings endpoints (on automatically with any sign-in) |
+| `public_profiles` | public profile pages for other people |
+| `welcome_email` | an email after sign-up |
+| `notifications` | in-app notifications (`users.notify`) |
+| `push` | web push for notifications; needs `notifications` |
+| `digests` | daily, weekly or monthly email summaries; needs `notifications` |
+| `realtime` | websocket channels declared with `channel` (see "Functions › channel") |
+| `swagger` | interactive API docs at `/api-docs` |
+
+Set an automatic feature to `false` to turn it off, such as `email_verify: false`.
+
+#### config
+
+Types: `string`, `integer`, `number`, `boolean`, `list` (comma-separated in the environment). `required: true` without a default stops the app from starting until it's set. Read with `superfect.config.get("MAX_PLANTS")`.
+
+#### audiences
+
+An audience answers "which owners let this viewer in?". Each rule reads records of a resource (`from`), keeps those matching `where` (one value must be `$viewer`, the person looking; other values are plain constants), and takes the owner ids from `owners`. With several rules use `any: [rule, rule]`. Built-in audiences: `public` (everyone, even signed out), `signed_in`, `owner`, `none` (nobody; only the server).
+
+### resources/<name>.yaml
+
+The file name is the resource name: lowercase letters, digits and `_`, starting with a letter. It can't be a built-in name (`users`, `settings`, `notifications`, `push_subscriptions` and the auth records).
+
+```yaml
+description: Plants people grow.
+access:
+  document: {choices: [public, followers, owner], default: owner}   # who can find each record
+  read: public                  # default for fields without their own read
+  write: owner                  # owner (default) or system
+  deny: [blocked]               # audiences that never see these records
+methods: [list, get, create, update, delete]   # also: replace. Default: list, get, create, update, delete
+shared_views: true              # adds /<name>/<id>/view and /<name>/views for other people
+schema:
+  name: {type: string, required: true, maxlength: 60}
+  notes: {type: string, maxlength: 2000, default: "", read: owner}
+  location:
+    type: string
+    maxlength: 80
+    default: ""
+    read: {choices: [public, followers, owner], default: followers}
+  photo: {type: media, types: [image/jpeg, image/png], max_bytes: 5242880}
+  likes: {type: integer, default: 0, write: system}
+  risk_score: {type: number, default: 0, read: none, write: system}
+  tags: {type: list, maxlength: 10, schema: {type: string, maxlength: 20}}
+  care: {type: dict, schema: {water_every_days: {type: integer, min: 1}}}
+indexes:
+  newest: {keys: {user_id: 1, _created: -1}}
+  one_name_each: {keys: {user_id: 1, name: 1}, unique: true}
+on_user_delete: cascade         # cascade | anonymize | keep, or {action: cascade, also: [field]}
+```
+
+#### access
+
+Everything is private until you open it up. Without an `access` block, `document`, `read` and `write` are all `owner`: only the person who created a record can find, read and change it.
+
+- `document`: who can find a record at all (through shared views). An audience, or `{choices: [...], default: ...}` to let the owner pick per record.
+- `read`: who can see fields that don't set their own `read`.
+- `write`: `owner` or `system`, for fields that don't set their own `write`.
+- `deny`: audiences that never see these records, whatever else allows.
+
+A field is shown to someone only if they can find the record *and* read the field.
+
+#### Field keys
+
+`type` (`string`, `integer`, `number`, `boolean`, `datetime`, `objectid`, `dict`, `list`, `media`), `description`, `required`, `nullable`, `default`, `minlength`, `maxlength`, `min`, `max`, `allowed`, `regex`, `schema` (for dict and list), `unique`, `empty`, `read`, `write`.
+
+- `read`: an audience name, or `{choices: [...], default: ...}` to let the owner choose per record. Only top-level fields have read rules.
+- `write: system`: the API refuses changes from people; only system functions can set it.
+- `type: media`: a file upload. The field stores a storage key; readers get a short-lived URL. Upload with `POST /api/v1/<name>/action/media-upload-url`, then save the returned `key` in the field.
+- With `document` choices the owner sets `visibility` on each record; with field choices they set `field_visibility: {field: choice}`.
+
+#### on_user_delete
+
+What happens to a person's records when they delete their account.
+
+- `cascade` (default): delete them, and their uploads.
+- `anonymize`: keep them with `user_id` cleared; uploads stay.
+- `keep`: keep them as they are.
+- `also: [field]` applies the same action to records whose objectid field points at the deleted person, such as `followed_user_id`. For `anonymize` those fields need `nullable: true`.
+
+### emails/
+
+Templates override built-in ones with the same name (`welcome.html`, `verify_email.html`, `password_reset.html`, `account_exists.html`, `notification.html`, `digest.html`) or add new ones for `superfect.mail.send`. Extend the layout:
+
+```html
+{% extends "_layout.html" %}
+{% block title %}Your plant needs water{% endblock %}
+{% block content %}<p>Hi {{ first_name }}, {{ plant_name }} is thirsty.</p>{% endblock %}
+```
+
+Always available: `app_name`, `app_url`, `support_email`, `year`, `theme`, `first_name`. Include `"_button.html"` with `button_url` and `button_text` for a call-to-action button.
+
+### migrations/
+
+Every deploy is a new release (`r1`, `r2`, ...). Your app keeps running for people who still have an older version open, so data and routes change in two steps. When a field changes in a way that existing records or older versions can't handle, add a migration file. Files are named `NNNN_what_it_does.yaml` and run once each, in order:
+
+```yaml
+description: Rename bio to about and give everyone a level
+steps:
+  - rename: {resource: profiles, from: bio, to: about}
+  - add_default: {resource: profiles, field: level, value: 1}
+```
+
+| step | what it does | when |
+|---|---|---|
+| `add_default: {resource, field, value}` | sets `field` to `value` on records that don't have it | right after deploy |
+| `backfill: {resource, field, task}` | calls your `@task` (like `profiles.fill_level`) with `resource`, `field` and a batch of `ids`; the task updates those records | right after deploy |
+| `copy: {resource, from, to}` | copies `from` into `to` where `to` is missing; `from` is kept | right after deploy |
+| `rename: {resource, from, to}` | copies `from` into `to` right after deploy, then removes `from` once no one uses an older version | both |
+| `drop: {resource, field}` | removes `field` once no one uses an older version | later |
+
+Rules the platform checks:
+
+- `rename` and `drop` need the old field already gone from `resources/<name>.yaml`; `copy`, `rename` and `add_default` need the new field there.
+- An `add_default` value must fit the field's rules.
+- Never edit or delete a migration file once it has been deployed. Add a new one.
+
+### Updating a live app
+
+Before a release goes out, the platform compares it with the one that's live and runs the new rules against the real data, without changing anything. The update is held back, with a message saying what to change, when:
+
+- existing records don't fit a new rule (a shorter `maxlength`, a new `allowed` list, a new unique index): fix them with a `backfill` migration, or loosen the rule;
+- a new required field has no `default` and no `add_default` or `backfill` migration;
+- something older versions rely on goes away while people still use them: a removed route or resource, a route that now needs a new input, returns less, or needs sign-in. Keep the old shape until older versions are gone, or add a new route alongside it.
+
+Changes that show data to more people (a wider `read`, a route that no longer needs sign-in, `privilege="system"`) always go to the app's owner for approval.
+
+Safe without anything extra: new resources, new optional fields or fields with a `default`, new routes, new optional inputs, and answers with more fields.
+
+People who still have an older version open keep getting that version's routes and functions until they reload. Web apps are asked to reload automatically (see "HTTP API › Releases").
+
+### web/
+
+The frontend lives in `web/` as a static site: HTML, JavaScript and assets, built with any tool (Vite works well). `package.json` needs a `build` script that writes the finished site to `web/dist`. Superfect builds and hosts it at the app's address, on the same domain as the API.
+
+The build gets two environment variables:
+
+- `SUPERFECT_API_URL`: where the API is, like `https://plants.superfect.app`. The realtime websocket is the same address with `https://` swapped for `wss://` (or `http://` for `ws://`) and `/realtime` on the end: `SUPERFECT_API_URL.replace(/^http/, "ws") + "/realtime"`. In dev that's `ws://localhost:8080/realtime`.
+- `SUPERFECT_RELEASE`: this release's name, to send as `X-Release` (see "HTTP API › Releases"). It is empty in dev; send the header only when it is set.
+
+With Vite, expose them with `envPrefix: ["VITE_", "SUPERFECT_"]` in `vite.config.js` and read `import.meta.env.SUPERFECT_API_URL`.
+
+How the site is built and served:
+
+- The build runs `npm ci`, then `npm run build`: include `package-lock.json`. It can download npm packages and nothing else.
+- The API uses `/api/`, `/auth/`, `/realtime`, `/.well-known/` and `/api-docs` on the same domain, so don't put frontend pages there. The one exception is `/auth/callback`, which is yours (see "HTTP API › Sign-in").
+- Any other path that isn't a file in `web/dist` gets `index.html`, so client-side routing works with ordinary paths like `/plants/42`.
+- `index.html` is never cached; every other file is cached for a long time, so give them content-hashed names (Vite does by default). Files from the previous release stay available while people still have it open.
+- A failed build holds the deploy back and reports the end of the build output.
+
+In dev you run the frontend yourself (`npm run dev`, port 5173), with `SUPERFECT_API_URL=http://localhost:8080`; the API accepts requests from `http://localhost:5173`, `http://localhost:4173` and `http://localhost:3000`. Never put secrets in the frontend: everything in it is public.
+
+### Checking the project
+
+The platform validates everything before deploy and points at the exact file and field to fix, such as `resources/plants.yaml field 'name': type must be one of ...`.
+
+### Outside services
+
+Your functions can only reach the hosts listed under `egress`. Use `requests` (or any library that respects the standard proxy settings) as usual: calls go through Superfect's proxy, which allows `https://` on port 443 and plain `http://` to those hosts, and refuses everything else with `403`. Functions can't reach anything else on the network, including the database.
+
+## Part 4: Functions
+
+Put Python modules in `functions/`. A function's name is `<module>.<function>`, such as `plants.water`.
+
+```python
+from superfect import Response, ctx, db, errors, hook, job, route, task
+from superfect import Room, channel, room
+```
+
+### @route
+
+```python
+@route(path, methods="GET", *, response, auth=True, rate=None, body=None, query=None,
+       privilege="user", summary="", timeout=None)
+```
+
+- `path`: like `/api/v1/plants/<plant_id>/water`. `<name>` segments become arguments. Paths under `/auth`, `/_dev`, `/health`, `/realtime`, `/api-docs`, `/static`, `/rpc` and `/.well-known` are reserved.
+- `methods`: `"GET"`, `"POST"`, `"PUT"`, `"PATCH"`, `"DELETE"`, or a list.
+- `auth`: `True` (signed in), `"optional"`, or `False`.
+- `rate`: `"30/minute"` (per IP), `("30/minute", "user")`, or a list of those.
+- `body` and `query`: field schemas (same keys as resource fields). The platform validates them before your code runs and passes `body=`/`query=`. GET and DELETE can't have a body.
+- `response`: required. The schema of the object you return; extra or wrong fields fail the request with 502. Return a dict, or `Response(body, status=201)`.
+- `timeout`: seconds, up to 30 (default 10).
+
+```python
+@route("/api/v1/plants/<plant_id>/water", methods="POST",
+       body={"amount_ml": {"type": "integer", "min": 1, "max": 5000, "required": True}},
+       response={"last_watered": {"type": "datetime"}})
+def water(plant_id, body):
+    plant = db.plants.update(plant_id, {"last_watered": ctx().now})
+    return {"last_watered": plant["last_watered"]}
+```
+
+### @hook
+
+Runs when records of a resource change through the API or through `db`.
+
+```python
+@hook(resource, event, *, privilege="user")
+```
+
+| event | arguments | return |
+|---|---|---|
+| `before_insert` | `doc` | `None`, or a dict of changes to apply before saving |
+| `before_update` | `changes`, `original` | `None`, or more changes to apply |
+| `before_delete` | `doc` | `None`; raise to stop the delete |
+| `after_insert` | `doc` | ignored; runs in the background, may run more than once |
+| `after_update` | `changes`, `original` | ignored; background |
+| `after_delete` | `doc` | ignored; background |
+
+`before_*` hooks run inside the request (5 second limit). Raise an error to refuse the change; the caller gets that error. Changes they return are validated against the schema. `after_*` hooks are retried if the platform is busy, so make them safe to run twice (`ctx().event_id` is stable across retries).
+
+```python
+@hook("follows", "before_insert")
+def no_self_follow(doc):
+    if doc["followed_user_id"] == ctx().viewer:
+        raise errors.Invalid("You can't follow yourself", reason="self_follow")
+```
+
+### @job
+
+```python
+@job("0 7 * * *", privilege="system")
+def morning_reminders():
+    ...
+```
+
+Five-field cron, in UTC. Jobs have no viewer, so a `user` job only sees public data; most jobs need `privilege="system"`.
+
+### @task
+
+Background work you start from other functions with `tasks.enqueue`.
+
+```python
+@task(privilege="system")
+def resize(input):
+    ...
+
+tasks.enqueue(resize, {"plant_id": str(plant["_id"])}, delay_seconds=60)
+```
+
+The task runs as the viewer who enqueued it, with its own privilege. It may run more than once.
+
+### channel
+
+Live channels the frontend joins over the websocket (see "HTTP API › Realtime"). Needs `features: {realtime: true}`.
+
+```python
+from superfect import channel, db, errors
+
+chat = channel("chat", authorize="can_read:gardens", presence=True,
+               publish_schema={"text": {"type": "string", "required": True, "maxlength": 500}})
+
+@chat.on_join
+def history(channel_id):
+    return {"recent": db.messages.find({"room": channel_id}, sort=[("_created", -1)], limit=20)}
+
+@chat.on_publish
+def save(channel_id, data):
+    if "http" in data["text"]:
+        raise errors.Invalid("Links aren't allowed", reason="no_links")
+    db.messages.insert({"room": channel_id, "text": data["text"]})
+    return data
+
+@chat.on_leave
+def gone(channel_id, reason):
+    ...
+```
+
+A channel is `<name>:<id>`, like `chat:<garden id>`. The id is any text up to 64 characters (letters, digits, `_ . : -`).
+
+| option | |
+|---|---|
+| `authorize` | who can join: `"signed_in"` (anyone signed in), `"user"` (the id must be the viewer's own id), `"can_read:<resource>"` (the id is a record in that resource the viewer can read). Or leave it out and add an `@<channel>.authorize` function. You must give one or the other; with both, both must agree. |
+| `publish_schema` | lets people send messages, checked against this schema before your code runs. Without it (and without `on_publish`) only your functions can send, with `realtime.publish`. |
+| `presence` | keep track of who's in each channel: the join reply lists `members`, others hear `member_joined` / `member_left`, and `realtime.members()` works. Off by default. |
+| `echo` | send people their own messages back. Off by default: the sender only gets an `ack`. |
+| `rate` | messages each person may send to one channel per second, 20 by default, at most 60. |
+| `max_bytes` | the largest message, 4096 by default, at most 16384. |
+| `ack` | `True` by default. With `ack=False`, successful publishes get no `ack` reply (errors still come back), which halves the traffic of fast streams. |
+| `volatile` | `False` by default. With `volatile=True`, when a person's connection falls behind, older undelivered messages of this channel are dropped and only the newest is kept, instead of the connection being closed. Use it for streams where only the latest value matters, like positions. |
+| `privilege` | for the handler functions, as for routes. |
+
+Handlers, all optional, each run as the person joining or sending:
+
+- `@<channel>.authorize def f(channel_id)`: return `True` to let them in.
+- `@<channel>.on_join def f(channel_id)`: whatever it returns is sent to the joiner as `state`. Raise an error to refuse the join. While it runs, the joiner isn't in `members` yet.
+- `@<channel>.on_publish def f(channel_id, data)`: return the message to send (you can change it), `None` to drop it quietly, or raise an error to tell the sender why.
+- `@<channel>.on_leave def f(channel_id, reason)`: `reason` is `"leave"` or `"disconnect"`. It runs after they've gone; it can't be refused, and isn't guaranteed if a server crashes.
+
+Every message goes through `on_publish`, so keep it quick. For fast streams, give the channel a `publish_schema` and no `on_publish`: the shape is checked without running your code. Channel names are lowercase letters, digits and `_`; `user` is taken by the platform.
+
+### @room
+
+A room runs one match of a real-time game on the server. Declare a class that extends `Room`; Superfect starts an instance for each match, runs its loop and connects the players (see "HTTP API › Realtime"). Needs `features: {realtime: true}`.
+
+```python
+from superfect import Room, db, errors, room
+
+MOVE = {
+    "turn": {"type": "number", "min": -1, "max": 1, "required": True},
+    "thrust": {"type": "boolean"},
+    "fire": {"type": "boolean"},
+}
+
+@room("duel", tick_rate=20, max_players=2, authorize="can_read:matches", privilege="system", input_schema=MOVE)
+class Duel(Room):
+    def on_create(self, options):
+        self.state = {"ships": {}, "shots": []}
+        self.goal = options.get("goal", 3)
+
+    def on_join(self, player):
+        self.state["ships"][player.id] = {"x": 0, "y": 0, "heading": 0, "hits": 0, "input": {}}
+        return {"goal": self.goal}
+
+    def on_input(self, player, data):
+        self.state["ships"][player.id]["input"] = data
+
+    def tick(self, dt):
+        for ship in self.state["ships"].values():
+            ship["heading"] += ship["input"].get("turn", 0) * 2.0 * dt
+            ...
+        if any(ship["hits"] >= self.goal for ship in self.state["ships"].values()):
+            self.end({"winner": ...})
+
+    def snapshot(self, player):
+        return {"ships": {pid: {k: v for k, v in ship.items() if k != "input"} for pid, ship in self.state["ships"].items()}}
+
+    def on_leave(self, player, reason):
+        self.state["ships"].pop(player.id, None)
+
+    def on_end(self, result):
+        if result:
+            db.matches.update(self.id, {"winner": result["winner"]})
+```
+
+A room is `<name>:<id>`, like `duel:<match id>`. The id is 1 to 64 letters, digits, `_` or `-`.
+
+| option | |
+|---|---|
+| `input_schema` | required: the shape of one input, checked before `on_input` sees it. Inputs that don't match never reach your code. |
+| `tick_rate` | ticks a second, 20 by default, at most 30. |
+| `snapshot_rate` | snapshots a second, `tick_rate` by default; lower it to save bandwidth. |
+| `max_players` | 8 by default, at most 64. Joining a full room fails with `room_full`. |
+| `input_rate` | inputs each player may send per second, 30 by default, at most 60. |
+| `authorize` | who can join: `"signed_in"`, or `"can_read:<resource>"` (the room id is a record in that resource the player can read). Or leave it out and give the class an `authorize(self, player)` method that returns `True` to let them in. |
+| `privilege` | for the room's `db` and other SDK calls, as for routes. |
+| `empty_timeout` | seconds a room stays open with nobody in it, 30 by default. Players who drop and come back within it carry on. |
+| `max_duration` | seconds before the room ends with reason `time_limit`, 2 hours by default, at most 6 hours. |
+| `create_only` | `False` by default: joining a room that doesn't exist starts it. With `True`, only `rooms.create` can start one (see "Services › rooms"). |
+
+Methods you can define, all optional:
+
+- `on_create(self, options)`: set up `self.state` and anything else. `options` come from `rooms.create`, or are `{}`.
+- `authorize(self, player)`: return `True` to let the player in.
+- `on_join(self, player)`: whatever it returns is sent to that player as `you`. Raise an error to refuse them (they get its reason and message).
+- `on_input(self, player, data)`: one checked input. Inputs are queued and applied in the order they arrived, right before the next tick. Raise an error to tell that player something is wrong; the room carries on.
+- `tick(self, dt)`: advance the game by `dt` seconds (`1 / tick_rate`).
+- `snapshot(self, player)`: what this player sees; `self.state` by default. Return only what they may know. At most 16 KB per snapshot.
+- `on_leave(self, player, reason)`: `reason` is `"leave"`, `"disconnect"` or `"kicked"`.
+- `on_end(self, result)`: the room is ending; save results here.
+
+What a room has:
+
+- `self.id`, `self.kind`, `self.tick_count`.
+- `self.players`: `{player id: Player}`; a `Player` has `id`, `username` and `joined_at`.
+- `self.now`: the current time (UTC), following the app clock as it was when the room started.
+- `self.state`: yours; the default snapshot.
+- `self.broadcast(event, data)`: send `{op: "room_event", name: event, data}` to every player now, for one-off moments (a hit, a sound, a message).
+- `self.send(player, event, data)`: the same to one player.
+- `self.kick(player, reason)`: remove a player.
+- `self.end(result=None)`: end the match after the current call; everyone gets `room_ended` with `result`.
+
+How a room behaves:
+
+- A room's methods are called one at a time, so you never need locks. Each one must return quickly: a slow `tick` delays the whole match and is reported in the logs.
+- State lives in the room's memory for as long as the match runs. It's gone when the room ends, so save anything you want to keep in `on_end`.
+- `on_join`, `authorize`, `on_input` and `on_leave` run as that player (their access rules apply to `db`); `on_create`, `tick`, `snapshot` and `on_end` run as the room, with only `privilege="system"` reaching beyond public data.
+- An exception other than `superfect.errors.*` ends the room with reason `crashed`; players get `room_ended` and the traceback is in the logs.
+- A match keeps running the version of your code it started with. After you deploy, new matches use the new code and matches already running finish on the old one, so a deploy never interrupts a game.
+
+### ctx()
+
+The current call's context:
+
+- `viewer`: the signed-in person's id (`ObjectId`), or `None`.
+- `signed_in`: whether `viewer` is set.
+- `privilege`: `"user"` or `"system"`.
+- `now`: the current time (UTC). Use this, not `datetime.now()`, so test clocks work.
+- `kind`, `name`: what's running.
+- `request_id`: the request's id.
+- `event_id`: stable for one hook or task event across retries.
+- `remaining()`: seconds left before the deadline.
+
+### privilege
+
+- `user` (default): every read and write is checked as the viewer, exactly like the public API.
+- `system`: reads see every field of every record; writes may set `write: system` fields and other people's records. Every system call is recorded in the audit log. Check `ctx().viewer` yourself before doing anything on someone's behalf.
+
+### Limits
+
+- Requests and replies: 1 MB.
+- Route timeout: 10 s by default, 30 s at most. Hooks: 5 s.
+- Functions calling the API that calls functions: 3 levels at most.
+- Rooms: 30 ticks a second, 64 players, 60 inputs a second per player, 1 KB per input, 16 KB per snapshot, 6 hours per match.
+
+## Part 5: Data
+
+```python
+from superfect import db
+
+db.plants                # a collection; same as db["plants"]
+```
+
+Only resources declared in `resources/` are available. Ids can be `ObjectId` or strings. Records come back as dicts with `_id`, `_created`, `user_id` and the fields the caller may see. The owner, and system functions, also get `_updated` and `_etag`.
+
+### Reading
+
+```python
+db.plants.find(where=None, sort=None, limit=30)   # list, at most 100
+db.plants.find_one(where=None, sort=None)          # dict or None
+db.plants.get(id)                                  # dict or None (None also when not visible)
+db.plants.count(where=None)                        # int
+```
+
+- `where`: a filter document: `{"name": "Fern"}`, `{"likes": {"$gte": 10}}`, `{"$or": [...]}`. Operators: `$eq $ne $gt $gte $lt $lte $in $nin $exists $not $all $size $elemMatch $regex $options $and $or $nor`.
+- `sort`: `[["_created", -1], ["_id", -1]]`, at most 3 fields.
+- As a `user` function you may filter and sort on `_id`, `_created`, `_updated`, `user_id`, and fields readable by `public` or `signed_in`. To filter on owner-only or choice fields, include `{"user_id": ctx().viewer}`. Fields with `read: none` need `privilege="system"`.
+- To page, filter on the last record you got: `{"_created": {"$lt": last["_created"]}}`.
+
+### Writing
+
+```python
+db.plants.insert(doc, owner=None)            # returns the saved record
+db.plants.update(id, changes, if_match=None) # partial update; returns the record
+db.plants.delete(id, if_match=None)          # True
+```
+
+- As `user`, writes behave like the public API for the viewer: they must own the record, `write: system` fields are refused, values are validated and media keys checked. Someone else's record gives `NotFound`.
+- As `system`, `insert(doc, owner=user_id)` creates a record for that person; without `owner` the record has none. System writes may set any field and change any record, and are still validated.
+- `if_match=record["_etag"]` makes the write fail with `Conflict` (reason `changed`) if someone changed the record since you read it.
+- Hooks run for these writes too.
+
+### Safe concurrent changes
+
+```python
+db.counters.mutate(id, lambda doc: {"value": doc["value"] + 1})
+```
+
+`mutate` reads the record, calls your function, and writes the returned changes only if nobody changed it in between, retrying up to 5 times. Return `None` or `{}` to change nothing. Use it for counters, game state, inventory and anything read-then-written.
+
+```python
+record, created = db.invites.insert_once({"code": code, "email": email}, key=["code"])
+```
+
+`insert_once` needs a unique index on the key fields. It returns the existing record if one already matches.
+
+```python
+job = db.jobs.claim(id, "status", "queued", "running", {"started_at": ctx().now})
+```
+
+`claim` moves a field from one value to another only if it still has the first value. It returns the record, or `None` if someone else claimed it.
+
+### Uploads
+
+See `storage.upload_url` (see "Services › storage"). The frontend can also call `POST /api/v1/<resource>/action/media-upload-url` directly.
+
+## Part 6: Services
+
+### storage
+
+```python
+from superfect import storage
+
+upload = storage.upload_url("plants", "photo", "image/jpeg", 120_000)
+# {"upload_url": ..., "key": "plants/<user>/<random>.jpg", "method": "PUT", "headers": {...}}
+```
+
+The viewer uploads with `PUT upload_url`, then saves `key` in the media field. Types and size come from the field's `types` and `max_bytes`.
+
+### realtime
+
+```python
+from superfect import realtime
+
+realtime.publish(f"garden:{garden_id}", {"event": "watered", "plant_id": "..."})
+realtime.push_to_user(user_id, "plant_thirsty", {"plant_id": "..."})
+realtime.members(f"garden:{garden_id}")
+# [{"id": "...", "username": "..."}]
+```
+
+Needs `features: {realtime: true}`. Channels are `<name>:<id>`, and `<name>` must be declared with `channel` (see "Functions › channel"); `user:<id>` is built in (each person's own channel). Messages are at most the channel's `max_bytes` (4 KB by default).
+
+`members` needs a channel with `presence=True`. A `user` function can list members only of channels the viewer is in, or could join by its `authorize` rule.
+
+### rooms
+
+```python
+from superfect import rooms
+
+room_id = rooms.create("duel", {"goal": 5}, id=match_id)  # id is optional; a random one is made up
+rooms.get("duel", room_id)
+# {"id": "...", "kind": "duel", "status": "waiting" | "running", "created_at": 1767225600.0,
+#  "players": [{"id": "...", "username": "..."}], "options": {"goal": 5}}
+rooms.list("duel")
+# [{...}, ...] running and waiting rooms, oldest first, at most 100
+```
+
+`rooms.create` reserves a room; it starts when the first player joins, and is dropped if nobody joins within two minutes. Options must be plain JSON, at most 4 KB. Creating an id that's already taken raises `Conflict` with reason `room_exists`. `rooms.get` returns `None` for a room that doesn't exist or has ended.
+
+### tasks
+
+```python
+from superfect import tasks
+
+tasks.enqueue("plants.resize", {"plant_id": "..."})
+tasks.enqueue(resize, {"plant_id": "..."}, delay_seconds=3600)
+```
+
+Delays up to 7 days.
+
+### mail
+
+```python
+from superfect import mail
+
+mail.send("thirsty.html", user_id, "Your plant needs water", plant_name="Fern")
+```
+
+Sends `emails/thirsty.html` to a user by id. You never see or choose email addresses.
+
+### users
+
+```python
+from superfect import users
+
+users.profiles([id1, id2])        # {id: {"user_id", "username", "first_name", ... public fields}}
+users.notify(user_id, "Watered!", "Ada watered your fern", link="/plants/123")
+```
+
+Needs the `notifications` feature. `notify` creates an in-app notification, sends web push when push is on, and includes it in email digests.
+
+### config
+
+```python
+from superfect import config
+
+config.get("MAX_PLANTS")          # typed value from superfect.yaml config
+config.all()
+```
+
+### secrets
+
+```python
+from superfect import secrets
+
+secrets.get("STRIPE_KEY")
+secrets.get("OPTIONAL_KEY", "")   # default when it hasn't been set
+```
+
+Only names listed under `secrets` in superfect.yaml are available; any other name raises `NotFound` with reason `unknown_secret`. Values are set in the Superfect dashboard and never appear in your code's environment, so call `secrets.get` inside your functions (not at import time). A value is cached for a minute. Never log a secret or return it from a route.
+
+### log
+
+```python
+from superfect import log
+
+log.info("watered", plant_id=str(plant["_id"]))
+log.error("payment failed", code=code)
+```
+
+Logs appear in the Superfect dashboard with the function name and viewer.
+
+## Part 7: Where your code runs
+
+Your `functions/` run on Superfect's servers in a locked-down Python environment. The platform calls them when a route is hit, a record changes, a job is due, a task is started or someone uses a channel. Your code only talks to the outside world through the `superfect` SDK and the hosts listed under `egress`.
+
+### Python and packages
+
+- Python 3.12 on Alpine Linux.
+- `superfect` is always installed. List anything else in `requirements.txt` at the project root, one package per line, with versions pinned (`requests==2.32.3`).
+- Packages are installed when the app is built, never at run time. They must install on Alpine Linux (musl): pure-Python packages and packages that publish `musllinux` wheels work; packages that need to compile C code may fail the build.
+
+### What your code can and can't do
+
+- **Data:** only through `superfect.db`, as the person using the app (see "Data"). There is no database connection, password or URL to find.
+- **Files:** the code folder is read-only. `/tmp` is writable scratch space (64 MB), emptied whenever the platform restarts your code; nothing in it can be run as a program. Keep files people upload in media fields (see "Services › storage").
+- **Network:** only the hosts listed under `egress`, over `https://` (port 443) or plain `http://` (see "Project files › Outside services"). Everything else is refused, including other machines on Superfect's network.
+- **Secrets:** only with `superfect.secrets.get(...)`, inside a function. They are never in environment variables.
+- **Resources:** 512 MB of memory and one CPU for the whole app's code; a limited number of processes and threads. Routes stop after their `timeout` (10 s by default, 30 s at most), `before_*` hooks after 5 s.
+- **Time:** use `ctx().now`, never `datetime.now()`, so test clocks work (see "Trying the app out").
+
+### Rules for reliable code
+
+- **Keep no state in memory between calls.** Several copies of your code run at once and are restarted at any time. A module-level dict, counter or cache is not shared between requests and can vanish. Store state in a resource.
+- **Do nothing at import time** beyond defining functions and constants: no `db`, `secrets`, `config` or network calls at the top of a module. Modules are imported when the app is built, where none of those are available, and the build fails.
+- **No background threads or loops.** Work that outlives a request goes in a `@task`; recurring work in a `@job`; a game loop in a `@room`, which runs the loop for you.
+- **Rooms are the exception to "no state in memory":** a room keeps its match in memory while it runs, and only there (see "Functions › @room").
+- **Make background work safe to repeat.** `after_*` hooks, tasks and jobs may run more than once. Use `ctx().event_id`, `insert_once` or `claim` to do something only once.
+- **Check before acting for someone.** A `privilege="system"` function can touch anyone's records: check `ctx().viewer` yourself first.
+- **Never log or return secrets, tokens or other people's private fields.** Logs are visible in the Superfect dashboard.
+
+### When something goes wrong
+
+- A raised `superfect.errors.*` reaches the caller as that error.
+- Any other exception becomes a 500 with reason `function_failed`. In dev and preview the traceback is in `details`; in production it is only in the logs.
+- A route that returns something that doesn't match its `response` schema fails with 502 `bad_response`.
+- If your code is restarting or overloaded, callers get 503 (`sandbox_unavailable` or `sandbox_busy`); clients should retry.
+
+## Part 8: Errors
+
+Raise these to refuse a request. The caller gets an HTTP error with your message and reason.
+
+```python
+from superfect import errors
+
+raise errors.Invalid("Pick a name up to 60 characters", reason="name_too_long")
+```
+
+| class | status | default reason |
+|---|---|---|
+| `errors.Invalid` | 422 | `invalid` |
+| `errors.Unauthorized` | 401 | `unauthorized` |
+| `errors.Forbidden` | 403 | `forbidden` |
+| `errors.NotFound` | 404 | `not_found` |
+| `errors.Conflict` | 409 | `conflict` |
+| `errors.Unavailable` | 503 | `unavailable` |
+| `errors.AppError(message, status, reason, details)` | any | `error` |
+
+Every error the frontend sees has this shape:
+
+```json
+{"_status": "ERR", "_error": {"code": 422, "message": "...", "reason": "...", "details": {}}, "_issues": {"field": "problem"}}
+```
+
+`_issues` appears when request fields aren't valid.
+
+### Reasons the platform returns
+
+| reason | meaning |
+|---|---|
+| `unauthorized` | not signed in, or the session ended |
+| `forbidden` | signed in but not allowed |
+| `not_found` | missing, or not visible to this person |
+| `not_allowed` | that method isn't enabled for the resource |
+| `invalid` | fields aren't valid; see `_issues` |
+| `invalid_filter` | a `where` or `sort` uses a field or operator you can't use |
+| `changed` | someone changed the record since you read it (`if_match`) |
+| `busy` | `mutate` kept losing to other writers |
+| `conflict` | a unique value is already taken |
+| `rate_limited` | too many requests; wait and retry |
+| `update_required` | 426: the page is on a release that's no longer served; reload it |
+| `payload_too_large` | more than 1 MB |
+| `unknown_resource` | `db.<name>` isn't declared in resources/ |
+| `unknown_task` | `tasks.enqueue` names a task that doesn't exist |
+| `unknown_template` | `mail.send` names a missing email template |
+| `unknown_secret` | `secrets.get` names a secret that isn't listed under `secrets` in superfect.yaml |
+| `feature_off` | the feature is turned off in superfect.yaml |
+| `unknown_channel` | `realtime.publish` or a join names a channel that isn't declared with `channel(...)` |
+| `no_presence` | `realtime.members` on a channel without `presence=True` |
+| `unknown_room` | `rooms.create`, `rooms.get` or a join names a room that isn't declared with `@room` |
+| `room_exists` | `rooms.create` with an id that's already taken |
+| `too_deep` | functions triggered each other more than 3 levels deep |
+| `bad_response` | a route returned something that doesn't match its `response` schema, or a hook returned invalid changes |
+| `function_failed` | your code raised an unexpected exception (500); in dev and preview the traceback is in `details` |
+| `sandbox_unavailable`, `sandbox_busy`, `runtime_unavailable` | the platform is restarting or overloaded; retry |
+
+## Part 9: HTTP API
+
+What your frontend calls. Send `Authorization: Bearer <access_token>` when signed in and JSON bodies with `Content-Type: application/json`.
+
+### Sign-in
+
+| call | body | notes |
+|---|---|---|
+| `POST /auth/signup` | `email, password, first_name?, last_name?` | 201 with tokens |
+| `POST /auth/login` | `email, password` | `access_token` (15 min), `refresh_token` (30 days) |
+| `POST /auth/token/refresh` | `refresh_token` | new pair; the old refresh token stops working |
+| `POST /auth/logout` | `refresh_token` | |
+| `POST /auth/logout-all` | | ends every session |
+| `POST /auth/password/forgot` | `email` | emails a reset link |
+| `POST /auth/password/reset` | `token, password` | |
+| `POST /auth/password/change` | `current_password, new_password` | |
+| `POST /auth/email/verify/request` | | |
+| `POST /auth/email/verify/confirm` | `token` | |
+| `GET /auth/oauth/google` | | starts Google sign-in (see below) |
+| `POST /auth/oauth/google/exchange` | `pickup` | tokens, like login |
+| `POST /auth/account/delete` | `password` (or `confirm: "DELETE"` for Google accounts) | applies `on_user_delete` |
+
+Tokens come back as `{access_token, refresh_token, token_type: "Bearer", ...}`. Refresh the access token before it expires; when a refresh fails with 401, the person has to sign in again.
+
+#### Pages your frontend provides
+
+Links in emails and the end of Google sign-in land on these frontend pages:
+
+| page | gets | then call |
+|---|---|---|
+| `/verify-email?token=` | the link from the verification email | `POST /auth/email/verify/confirm` with `token` |
+| `/password-reset?token=` | the link from the reset email | `POST /auth/password/reset` with `token` and the new `password` |
+| `/auth/callback?pickup=` | the end of Google sign-in | `POST /auth/oauth/google/exchange` with `pickup` (valid for a minute, once) |
+| `/auth/callback?error=` | Google sign-in failed: `google_failed`, `missing_email`, `google_email_unverified`, `account_unavailable`, `account_exists_unverified` | show a message |
+| `/settings/notifications` | the link in digest emails | show the email settings below |
+
+Start Google sign-in by sending the browser to `GET /auth/oauth/google` (a full page load, not `fetch`).
+
+### Your resources
+
+For a resource `plants` with all methods:
+
+| call | |
+|---|---|
+| `GET /api/v1/plants` | the signed-in person's records; `?where={"name":"Fern"}&sort=-_created&max_results=20&page=2` |
+| `POST /api/v1/plants` | create |
+| `GET /api/v1/plants/<id>` | one of your records |
+| `PATCH /api/v1/plants/<id>` | send header `If-Match: <_etag>` |
+| `DELETE /api/v1/plants/<id>` | send header `If-Match: <_etag>` |
+| `POST /api/v1/plants/action/media-upload-url` | `field, content_type, content_length` → `upload_url, key` |
+
+Lists come back as `{"_items": [...], "_meta": {"page", "max_results", "total"}}`; `max_results` is at most 50 (default 25). Records carry `_id`, `_created`, `_updated`, `_etag` and the fields you may see. `where` uses the same filters as `db.find` (see "Data › Reading"); `sort` is a field name, with `-` for newest first.
+
+With `shared_views: true`, other people's records are read here, showing only the fields they may see:
+
+| call | |
+|---|---|
+| `GET /api/v1/plants/<id>/view` | one record |
+| `GET /api/v1/plants/views?ids=<id>,<id>` | up to 100 records by id |
+| `GET /api/v1/plants/views?owner=<user_id>&limit=20&cursor=<next_cursor>` | one person's records, newest first |
+
+### Users, settings, notifications, push
+
+| call | |
+|---|---|
+| `GET /api/v1/users` | your own profile |
+| `PATCH /api/v1/users/<id>` | update your profile (`If-Match`) |
+| `GET /api/v1/users/<id>/profile` | someone's public profile |
+| `GET /api/v1/users/is-username-available?u=` | needs `public_profiles` |
+| `POST /api/v1/users/<id>/action/gen-profile-pic-upload-url` | `content_type` (`image/jpeg` or `image/png`), `content_length` (up to 5 MB) → `upload_url, public_url, method, headers`; upload with `PUT`, then `PATCH` your profile with `profile_picture_url: public_url` |
+| `POST /api/v1/users/<id>/action/delete-profile-picture` | |
+| `GET /api/v1/settings` | your settings (one record) |
+| `PATCH /api/v1/settings/<id>` | change `language` (`en fr es de it pt ru zh ja ko`) or `notifications: {email_frequency: never\|daily\|weekly\|monthly, email_content: [activity, marketing]}` (`If-Match`) |
+| `GET /api/v1/notifications` | your notifications |
+| `POST /api/v1/notifications/<id>/action/dismiss` | |
+| `POST /api/v1/notifications/action/dismiss-all` | |
+| `GET /api/v1/push_subscriptions/config` | `{public_key}`, the VAPID key for `pushManager.subscribe` |
+| `POST /api/v1/push_subscriptions/action/subscribe` | the browser's `PushSubscription` as JSON (`endpoint`, `keys`) |
+| `POST /api/v1/push_subscriptions/action/unsubscribe` | `endpoint` |
+
+A push arrives in your service worker as JSON `{title, body, link, tag}`; show it with `showNotification` and open `link` on click.
+
+Profiles have `username`, `first_name`, `last_name`, `bio` and `profile_picture_url`, plus the fields under `users.fields` in superfect.yaml. `GET /api/v1/users/<id>/profile` needs `public_profiles` and shows only public fields.
+
+### Your routes
+
+Every `@route` is served at its path, with the auth, rate limit and validation you declared. API docs are at `/api-docs` when the `swagger` feature is on.
+
+### Realtime
+
+When the `realtime` feature is on, connect a websocket to `/realtime` and send JSON messages. Sign in first:
+
+```js
+ws.send(JSON.stringify({op: "auth", token: accessToken}))
+// <- {op: "ready", user: {id, username}, expires_at}
+ws.send(JSON.stringify({op: "join", channel: `chat:${gardenId}`, ref: "1"}))
+// <- {op: "joined", channel, ref: "1", members: [...], state: ...}
+ws.send(JSON.stringify({op: "publish", channel: `chat:${gardenId}`, data: {text: "hi"}, ref: "2"}))
+// <- {op: "ack", channel, ref: "2"}
+// others get {op: "message", channel, from: {id, username}, data: {text: "hi"}}
+```
+
+| send | |
+|---|---|
+| `{op: "auth", token}` | first message, within 10 s; send again with a fresh token before `expires_at` |
+| `{op: "join", channel, ref?}` | replies `joined` (with `members` if the channel has presence, `state` from `on_join`) |
+| `{op: "leave", channel, ref?}` | replies `left` |
+| `{op: "publish", channel, data, ref?}` | replies `ack` (unless the channel has `ack=False`); the message goes to everyone else in the channel |
+| `{op: "ping", ref?}` | replies `pong` |
+
+| receive | |
+|---|---|
+| `message` | `{channel, from, data}`; `from` is `null` when your functions sent it |
+| `member_joined`, `member_left` | `{channel, user}`, on channels with presence; once per person, however many tabs they have |
+| `release` | `{release}`: a new version of the app is live; reload when convenient (see "HTTP API › Releases") |
+| `error` | `{code, ref?, message?, details?, room?}`; `code` is a reason from "Errors › Reasons the platform returns" or one of `unknown_channel`, `forbidden`, `not_joined`, `read_only`, `too_many_channels`, `too_large`, `rejected`, `rate_limited`, `bad_message`, `unknown_op`, or a room error below |
+
+`ref` is anything you choose (text or a number, up to 64 characters); it comes back on the reply so you can match them up. Messages for a channel can arrive just before its `joined` reply. Each person's own `user:<their id>` channel is built in and gets `realtime.push_to_user` events and notifications. Limits: 10 channels and one room per connection; 120 messages a second per connection in all, and each channel's `rate` (20 by default) and `max_bytes` (4 KB by default); a room's `input_rate`. The socket closes with code 4001 when the session ends; reconnect and join again.
+
+#### Rooms
+
+```js
+ws.send(JSON.stringify({op: "room_join", room: `duel:${matchId}`, ref: "r1"}))
+// <- {op: "room_joined", room, ref: "r1", you: {...}, tick_rate: 20, tick: 0, players: [{id, username}], state: {...}}
+ws.send(JSON.stringify({op: "input", room: `duel:${matchId}`, seq: 1, data: {turn: -1, thrust: true}}))
+// <- {op: "snapshot", room, tick: 41, ack: 1, data: {...}}   (tick_rate times a second, or snapshot_rate)
+```
+
+| send | |
+|---|---|
+| `{op: "room_join", room, ref?}` | replies `room_joined` with `you` (from `on_join`), `players` and `state` (your first snapshot). Errors: `forbidden`, `room_full`, `room_not_found`, `unknown_room`, `one_room`, `already_in_room`, or the reason `on_join` raised. |
+| `{op: "input", room, seq?, data}` | no reply when it's accepted. `seq` is a whole number you count up from 0; the next snapshots carry it back as `ack`. Errors: `invalid` (with `details`), `too_large` (over 1 KB), `rate_limited`, `not_in_room`. |
+| `{op: "room_leave", room, ref?}` | replies `room_left` |
+
+| receive | |
+|---|---|
+| `snapshot` | `{room, tick, ack, data}`: `data` is `snapshot(player)` for you; `ack` is the last `seq` of yours that the server has applied (or `null`). Snapshots may be skipped when your connection is slow; only the newest matters. |
+| `room_event` | `{room, name, data}` from `broadcast` or `send` |
+| `player_joined`, `player_left` | `{room, player: {id, username}}`, plus `reason` when leaving |
+| `room_left` | `{room, reason}`: you left, or were removed (`kicked` or your own reason from `kick`; `replaced` when you joined the same room from another tab) |
+| `room_ended` | `{room, result, reason}`: `ended` (the game called `end`), `empty`, `time_limit`, `crashed`, or `server_error` (try joining again) |
+
+Errors about a room carry `room`. After `room_ended` or `room_left` you can join another room on the same connection.
+
+#### MessagePack
+
+Connect to `/realtime?encoding=msgpack` to send and receive every message as binary MessagePack instead of JSON text, with the same fields. It's smaller and faster to decode, which helps games. In the browser, `@msgpack/msgpack` works: `ws.binaryType = "arraybuffer"`, `ws.send(encode(message))`, and `decode(new Uint8Array(event.data))`. On a MessagePack connection, text messages are refused with `bad_message`.
+
+### Releases
+
+Every deploy is a release with a name like `r12`. Superfect gives the frontend its own release name when it builds it, as `SUPERFECT_RELEASE`. Send it on every request:
+
+```js
+fetch(url, {headers: {"X-Release": SUPERFECT_RELEASE, ...}})
+```
+
+- The backend keeps answering a page that is still on an older release the way that release expects, until the page reloads.
+- Every response carries the live release in its `X-Release` header. When it differs from yours, a newer version is out; reload when it won't interrupt the person.
+- Realtime connections get `{op: "release", release}` when a new release goes live.
+- Once nobody is left on an old release and its data has been cleaned up, requests from it get `426` with reason `update_required`. Reload the page right away.
+
+### Errors
+
+Every error has the same JSON shape; the format and every reason are in "Errors" (Part 8).
+
+## Part 10: Trying the app out
+
+Dev and preview copies of the app have extra endpoints for testing. They don't exist in production: there they answer 404. If the preview needs it, send the dev token you were given as `X-Dev-Token`.
+
+### Test users
+
+```
+POST /_dev/users
+{"email": "ada@example.com", "first_name": "Ada", "password": "...", "verified": true}
+```
+
+Every field is optional; a random email and password are made up when left out. The reply is `{user_id, email, password, username, access_token, refresh_token, token_type}`, so you can call the API as that person straight away with `Authorization: Bearer <access_token>`. No welcome email is sent. Make two users to check that one can't see or change the other's private records.
+
+### The clock
+
+`ctx().now` and everything time-based on the platform (jobs, digests, expiring links) follow the app clock, which you can move in dev and preview:
+
+| call | |
+|---|---|
+| `GET /_dev/clock` | `{now, offset_seconds}` |
+| `POST /_dev/clock` `{"advance_seconds": 86400}` | move forward a day |
+| `POST /_dev/clock` `{"offset_seconds": 0}` | set the offset directly |
+| `DELETE /_dev/clock` | back to real time |
+
+The change reaches background work within a second or so.
+
+### Running a job now
+
+```
+POST /_dev/jobs/<name>
+```
+
+`<name>` is one of your `@job` functions, like `plants.thirsty_reminders`, or a built-in: `digests` (send the email digests that are due) or `migrations` (run pending migrations; see "Project files › migrations/"). The reply is `{name, result}`; a job that fails gives 500 `job_failed` with the error.
+
+### Seeing what happened
+
+- Your `superfect.log` lines and every failure appear in the Superfect dashboard, with the function name and viewer.
+- In dev and preview a `function_failed` error carries the traceback in `details`.
+- A room that crashes or ticks too slowly says so in the logs, with the traceback pointing at your file.
+
+### Before it goes live
+
+Superfect checks every deploy automatically:
+
+- **The project files:** each problem is reported with the file and field to fix.
+- **Security:** it creates test users and records, then tries to read and change them as strangers and signed-out visitors, sends bad input to every route and room, tries to join rooms it shouldn't, and checks rate limits. Anything that shows private data or crashes holds the deploy back.
+- **Privacy:** a plain-language summary of who can see what goes to the app's owner.
+- **Updates to a live app:** see "Project files › Updating a live app".
+
+Each finding says what to change.
+
+## Part 11: Worked example: a plant-watering app
+
+People keep a list of plants, friends can see the ones they share, and everyone gets a morning email when a plant is thirsty.
+
+### superfect.yaml
+
+```yaml
+runtime: 1
+name: Pocket Garden
+config:
+  THIRSTY_AFTER_DAYS: {type: integer, default: 3}
+audiences:
+  friends:
+    description: people the owner added as friends
+    from: friendships
+    where: {friend_id: $viewer}
+    owners: user_id
+```
+
+### resources/plants.yaml
+
+```yaml
+access:
+  document: {choices: [public, friends, owner], default: friends}
+  read: public
+shared_views: true
+schema:
+  name: {type: string, required: true, maxlength: 60}
+  notes: {type: string, maxlength: 2000, default: "", read: owner}
+  photo: {type: media, types: [image/jpeg, image/png], max_bytes: 5242880}
+  last_watered: {type: datetime, nullable: true, default: null, write: system}
+  waterings: {type: integer, default: 0, write: system}
+indexes:
+  mine: {keys: {user_id: 1, _created: -1}}
+```
+
+### resources/friendships.yaml
+
+```yaml
+methods: [list, create, delete]
+schema:
+  friend_id: {type: objectid, required: true}
+indexes:
+  once: {keys: {user_id: 1, friend_id: 1}, unique: true}
+on_user_delete: {action: cascade, also: [friend_id]}
+```
+
+### functions/plants.py
+
+```python
+import datetime
+
+from superfect import config, ctx, db, errors, hook, job, mail, route
+
+
+@hook("friendships", "before_insert")
+def not_yourself(doc):
+    if doc["friend_id"] == ctx().viewer:
+        raise errors.Invalid("You can't add yourself", reason="self_friend")
+
+
+@route("/api/v1/plants/<plant_id>/water", methods="POST", privilege="system",
+       response={"waterings": {"type": "integer"}, "last_watered": {"type": "datetime"}})
+def water(plant_id):
+    plant = db.plants.get(plant_id)
+    if plant is None or plant["user_id"] != ctx().viewer:
+        raise errors.NotFound("No such plant")
+    saved = db.plants.mutate(plant_id, lambda p: {"waterings": p["waterings"] + 1, "last_watered": ctx().now})
+    return {"waterings": saved["waterings"], "last_watered": saved["last_watered"]}
+
+
+@job("0 7 * * *", privilege="system")
+def thirsty_reminders():
+    cutoff = ctx().now - datetime.timedelta(days=config.get("THIRSTY_AFTER_DAYS"))
+    for plant in db.plants.find({"last_watered": {"$lt": cutoff}}, limit=100):
+        mail.send("thirsty.html", plant["user_id"], f"{plant['name']} is thirsty", plant_name=plant["name"])
+```
+
+`water` is a system route because `waterings` and `last_watered` are `write: system`, so people can't set them directly; the route checks ownership itself.
+
+### emails/thirsty.html
+
+```html
+{% extends "_layout.html" %}
+{% block title %}{{ plant_name }} is thirsty{% endblock %}
+{% block content %}<p>Hi {{ first_name }}, {{ plant_name }} hasn't been watered in a while.</p>{% endblock %}
+```
