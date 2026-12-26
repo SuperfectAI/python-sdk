@@ -3,6 +3,7 @@ from typing import Any, Callable, Optional, Sequence, Union
 from bson import ObjectId
 
 from superfect import rpc
+from superfect.context import ctx
 from superfect.errors import Conflict, Invalid, NotFound
 
 Id = Union[ObjectId, str]
@@ -59,10 +60,19 @@ class Collection:
         try:
             return self.insert(doc, owner=owner), True
         except Conflict as e:
-            fields = e.details.get("fields") if isinstance(e.details, dict) else None
-            if not isinstance(fields, list) or not fields or not set(fields) <= set(key):
+            details = e.details if isinstance(e.details, dict) else {}
+            fields = details.get("fields")
+            owner_field = details.get("owner_field")
+            implied = {owner_field} if isinstance(owner_field, str) and owner_field in (fields or []) else set()
+            if not isinstance(fields, list) or not fields or not set(fields) <= set(key) | implied:
                 raise
-            existing = self.find_one({name: doc.get(name) for name in key})
+            where = {name: doc.get(name) for name in key if name not in implied}
+            if implied:
+                who = owner if owner is not None else doc.get(owner_field) or ctx().viewer
+                if who is None:
+                    raise
+                where[owner_field] = who
+            existing = self.find_one(where)
             if existing is None:
                 raise
             return existing, False

@@ -278,7 +278,7 @@ A field is shown to someone only if they can find the record *and* read the fiel
 
 - `read`: an audience name, or `{choices: [...], default: ...}` to let the owner choose per record. Only top-level fields have read rules.
 - `write: system`: the API refuses changes from people; only system functions can set it.
-- `type: media`: a file upload. The field stores a storage key; readers get a short-lived URL. Upload with `POST /api/v1/<name>/action/media-upload-url`, then save the returned `key` in the field.
+- `type: media`: a file upload. The field stores a storage key; readers get a short-lived URL. Upload with `POST /api/v1/<name>/action/media-upload-url`, then save the returned `key` in the field. A stored key that isn't an upload for this resource and the record's owner reads as `""`.
 - With `document` choices the owner sets `visibility` on each record; with field choices they set `field_visibility: {field: choice}`.
 
 #### on_user_delete
@@ -667,7 +667,7 @@ from superfect import db
 db.plants                # a collection; same as db["plants"]
 ```
 
-Only resources declared in `resources/` are available. Ids can be `ObjectId` or strings. Records come back as dicts with `_id`, `_created`, `user_id` and the fields the caller may see. The owner, and system functions, also get `_updated` and `_etag`.
+Only resources declared in `resources/` are available. Ids can be `ObjectId` or strings, also in `where` filters on `_id`, `user_id` and `objectid` fields (`{"event_id": "6650..."}` matches). Records come back as dicts with `_id`, `_created`, `user_id` and the fields the caller may see. The owner, and system functions, also get `_updated` and `_etag`.
 
 ### Reading
 
@@ -709,6 +709,12 @@ record, created = db.invites.insert_once({"code": code, "email": email}, key=["c
 ```
 
 `insert_once` needs a unique index on the key fields. It returns the existing record, with `created` `False`, only when the clash is on those key fields; a clash on any other unique index raises `Conflict` as usual.
+
+The unique index may include the owner field (`user_id`) for "one per person" records such as a daily entry. You don't need to send `user_id`: `insert_once` matches it against `owner` if given, otherwise against the viewer.
+
+```python
+entry, created = db.entries.insert_once({"day": today}, key=["user_id", "day"])
+```
 
 ```python
 job = db.jobs.claim(id, "status", "queued", "running", {"started_at": ctx().now})
@@ -910,7 +916,7 @@ Every error the frontend sees has this shape:
 | `rate_limited` | too many requests; wait and retry |
 | `bad_code` | a two-factor code is wrong, too old or already used |
 | `challenge_expired` | a two-factor sign-in took longer than 5 minutes or had 5 wrong codes; sign in again |
-| `already_enabled`, `not_enabled`, `no_setup`, `setup_changed` | a two-factor call doesn't fit the current state: it's already on, it's off, `setup` wasn't called first, or `setup` was called again in another tab (start over) |
+| `already_enabled`, `not_enabled`, `no_setup`, `setup_changed`, `two_factor_changed` | a two-factor call doesn't fit the current state: it's already on, it's off, `setup` wasn't called first, `setup` was called again in another tab (start over), or two-factor sign-in was turned off or reset while new recovery codes were being made (no codes were saved; reload its state) |
 | `storage_full` | 507: the app has used all of its storage. Creating, changing and uploading are refused until space is freed or the owner upgrades; reading and deleting still work. Show the message to the person as it is. |
 | `update_required` | 426: the page is on a release that's no longer served; reload it |
 | `payload_too_large` | more than 1 MB |
@@ -939,13 +945,13 @@ What your frontend calls. Send `Authorization: Bearer <access_token>` when signe
 
 | call | body | notes |
 |---|---|---|
-| `POST /auth/signup` | `email, password, first_name?, last_name?` | 201 with tokens; passwords are 8 characters to 72 bytes (about 72 letters, fewer with accents or emoji) |
-| `POST /auth/login` | `email, password` | `access_token` (15 min), `refresh_token` (30 days) |
+| `POST /auth/signup` | `email, password, first_name?, last_name?` | 201 with tokens; at most 5 an hour per email (429) |
+| `POST /auth/login` | `email, password` | `access_token` (15 min), `refresh_token` (30 days); after 10 wrong passwords in an hour for one email from one address, that address gets 429 for that email (right passwords and other addresses aren't affected) |
 | `POST /auth/token/refresh` | `refresh_token` | new pair; the old refresh token stops working |
 | `POST /auth/logout` | `refresh_token` | |
 | `POST /auth/logout-all` | | ends every session |
-| `POST /auth/password/forgot` | `email` | emails a reset link |
-| `POST /auth/password/reset` | `token, new_password` | |
+| `POST /auth/password/forgot` | `email` | emails a reset link; at most 3 an hour per email from one address and 10 an hour per email (429) |
+| `POST /auth/password/reset` | `token, new_password` | also confirms the email address |
 | `POST /auth/password/change` | `current_password, new_password` | new tokens; every other session ends and unused reset links stop working |
 | `POST /auth/email/verify/request` | | |
 | `POST /auth/email/verify/confirm` | `token` | |
@@ -953,6 +959,8 @@ What your frontend calls. Send `Authorization: Bearer <access_token>` when signe
 | `POST /auth/oauth/google/exchange` | `pickup` | tokens, like login |
 | `POST /auth/two-factor/verify` | `challenge, code` | finishes a sign-in that asked for a code (see below) |
 | `POST /auth/account/delete` | `password` (or `confirm: "DELETE"` for Google accounts, within 10 minutes of signing in; refreshing tokens doesn't count) | applies `on_user_delete`; removes the profile picture and uploads |
+
+Passwords (sign-up, reset and change) need at least 8 characters, an uppercase letter, a lowercase letter, a digit and a symbol, and at most 72 bytes (about 72 letters, fewer with accents or emoji). Show these rules on the form. A password that breaks them gets 422 with reason `weak_password`, a message that says what's missing ("Choose a stronger password: it needs an uppercase letter and a digit"), and `details.missing` listing `too_short`, `too_long`, `uppercase`, `lowercase`, `digit` or `symbol`.
 
 Tokens come back as `{access_token, refresh_token, token_type: "Bearer", ...}`. Refresh the access token before it expires; when a refresh fails with 401, the person has to sign in again.
 
@@ -995,13 +1003,14 @@ For a resource `plants` with all methods:
 | call | |
 |---|---|
 | `GET /api/v1/plants` | the signed-in person's records; `?where={"name":"Fern"}&sort=-_created&max_results=20&page=2` |
-| `POST /api/v1/plants` | create |
+| `POST /api/v1/plants` | create; the server picks `_id` (sending one is 422) |
 | `GET /api/v1/plants/<id>` | one of your records |
 | `PATCH /api/v1/plants/<id>` | send header `If-Match: <_etag>` |
+| `PUT /api/v1/plants/<id>` | replace; send header `If-Match: <_etag>`; fields only the server writes and fields nobody reads keep their values |
 | `DELETE /api/v1/plants/<id>` | send header `If-Match: <_etag>` |
 | `POST /api/v1/plants/action/media-upload-url` | `field, content_type, content_length` → `upload_url, key` |
 
-Lists come back as `{"_items": [...], "_meta": {"page", "max_results", "total"}}`; `max_results` is at most 50 (default 25). Records carry `_id`, `_created`, `_updated`, `_etag` and the fields you may see. `where` uses the same filters as `db.find` (see "Data › Reading"); `sort` is a field name, with `-` for newest first. `?projection=` isn't supported (400); every record comes back with the fields you may see.
+Lists come back as `{"_items": [...], "_meta": {"page", "max_results", "total"}}`; `max_results` is at most 50 (default 25). Records carry `_id`, `_created`, `_updated`, `_etag` and the fields you may see. `where` uses the same filters and operators as `db.find` (see "Data › Reading"), on fields you can read; anything else is 400 `invalid_filter`; `sort` is a field name, with `-` for newest first. `?projection=` isn't supported (400); every record comes back with the fields you may see.
 
 With `shared_views: true`, other people's records are read here, showing only the fields they may see:
 
@@ -1109,7 +1118,7 @@ fetch(url, {headers: {"X-Release": SUPERFECT_RELEASE, ...}})
 - The backend keeps answering a page that is still on an older release the way that release expects, until the page reloads.
 - Every response carries the live release in its `X-Release` header. When it differs from yours, a newer version is out; reload when it won't interrupt the person.
 - Realtime connections get `{op: "release", release}` when a new release goes live.
-- Once nobody is left on an old release and its data has been cleaned up, requests from it get `426` with reason `update_required`. Reload the page right away.
+- Once no signed-in person is left on an old release and its data has been cleaned up, requests from it get `426` with reason `update_required`. Reload the page right away.
 
 ### Errors
 
