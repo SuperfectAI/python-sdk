@@ -4,6 +4,7 @@ import hmac
 import json
 import logging
 import argparse
+import inspect
 import importlib
 import traceback
 from typing import Any, Optional
@@ -81,12 +82,26 @@ def _channel(entry, payload: dict) -> Any:
     return entry.func(channel_id=channel_id)
 
 
+def _webhook(entry, payload: dict) -> dict:
+    kwargs = {"event": payload.get("event")}
+    params = inspect.signature(entry.func).parameters
+    if "headers" in params or any(param.kind == param.VAR_KEYWORD for param in params.values()):
+        kwargs["headers"] = payload.get("headers") or {}
+    from superfect.app import Response as Reply
+    result = entry.func(**kwargs)
+    if isinstance(result, Reply):
+        return {"status": result.status, "body": result.body}
+    return {"status": 200, "body": result}
+
+
 def run(target: Registry, kind: str, name: str, payload: Any) -> Any:
     entry = target.lookup(kind, name)
     if entry is None:
         raise AppError(f"No {kind} called {name}", status=500, reason="unknown_function")
     if kind == "route":
         return _route(entry, payload or {})
+    if kind == "webhook":
+        return _webhook(entry, payload or {})
     if kind == "hook":
         result = _hook(entry, payload or {})
         return result if entry.spec["event"].startswith("before_") else None
@@ -107,9 +122,18 @@ def _failure(status: int, message: str, reason: str, details: Any = None) -> dic
     return {"ok": False, "error": {"status": status, "message": message, "reason": reason, "details": details}}
 
 
+def require_secret(secret: str) -> None:
+    if secret or os.environ.get("ENV", "production") != "production":
+        return
+    if os.environ.get("ALLOW_NO_INVOKE_SECRET", "").lower() in ("1", "true", "yes"):
+        return
+    raise SetupError("SANDBOX_INVOKE_SECRET must be set when ENV=production; set ALLOW_NO_INVOKE_SECRET=true only for local testing")
+
+
 def create_app(target: Registry = registry, functions_dir: Optional[str] = None, secret: Optional[str] = None) -> Flask:
-    load_functions(functions_dir or os.environ.get("SF_FUNCTIONS_DIR", DEFAULT_FUNCTIONS_DIR), target)
     secret = secret if secret is not None else os.environ.get("SANDBOX_INVOKE_SECRET", "")
+    require_secret(secret)
+    load_functions(functions_dir or os.environ.get("SF_FUNCTIONS_DIR", DEFAULT_FUNCTIONS_DIR), target)
     manifest = target.manifest()
     expected = manifest_hash(manifest)
     app = Flask("superfect.runner")

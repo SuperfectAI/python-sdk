@@ -21,6 +21,14 @@ CHANNEL_MAX_RATE = 60
 CHANNEL_MAX_BYTES = 16384
 CHANNEL_EVENTS = {"authorize": ["channel_id"], "on_join": ["channel_id"], "on_leave": ["channel_id", "reason"],
                   "on_publish": ["channel_id", "data"]}
+WEBHOOK_VERIFY = {
+    "stripe": {"signature_header": "Stripe-Signature", "timestamp_header": None, "id_field": "id", "id_header": None},
+    "github": {"signature_header": "X-Hub-Signature-256", "timestamp_header": None, "id_field": None, "id_header": "X-GitHub-Delivery"},
+    "hmac-sha256": {"signature_header": "X-Signature", "timestamp_header": "X-Timestamp", "id_field": "id", "id_header": None},
+}
+WEBHOOK_PATH = re.compile(r"^/hooks(/[A-Za-z0-9_.~-]+)+$")
+SECRET_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+HEADER_NAME = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 
 Rate = Union[str, Sequence]
 
@@ -54,8 +62,8 @@ class Registry:
         return found if found is not None and found.kind == kind else None
 
     def manifest(self) -> dict:
-        groups: dict = {"routes": [], "hooks": [], "jobs": [], "tasks": [], "channels": []}
-        plural = {"route": "routes", "hook": "hooks", "job": "jobs", "task": "tasks", "channel": "channels"}
+        groups: dict = {"routes": [], "hooks": [], "jobs": [], "tasks": [], "channels": [], "webhooks": []}
+        plural = {"route": "routes", "hook": "hooks", "job": "jobs", "task": "tasks", "channel": "channels", "webhook": "webhooks"}
         for name in sorted(self.functions):
             entry = self.functions[name]
             if entry.kind != "channel":
@@ -148,6 +156,37 @@ def route(path: str, methods: Union[str, Sequence[str]] = "GET", *, response: di
         if timeout is not None:
             spec["timeout"] = timeout
         return registry.add("route", func, spec)
+    return decorator
+
+
+def webhook(path: str, *, verify: str, secret: str, privilege: str = "user", rate: Optional[Rate] = None,
+            signature_header: Optional[str] = None, timestamp_header: Optional[str] = None, id_field: Optional[str] = None,
+            id_header: Optional[str] = None, timeout: Optional[float] = None, summary: str = "") -> Callable:
+    def decorator(func: Callable) -> Callable:
+        where = _where(func)
+        if not isinstance(path, str) or not WEBHOOK_PATH.match(path):
+            raise SetupError(f"{where}: path must start with /hooks/, like /hooks/stripe (no <parameters>)")
+        if verify not in WEBHOOK_VERIFY:
+            raise SetupError(f"{where}: verify must be one of {', '.join(WEBHOOK_VERIFY)}")
+        if not isinstance(secret, str) or not SECRET_NAME.match(secret):
+            raise SetupError(f"{where}: secret is the NAME of a secret listed in superfect.yaml, like 'STRIPE_WEBHOOK_SECRET'")
+        defaults = WEBHOOK_VERIFY[verify]
+        chosen = {"signature_header": signature_header or defaults["signature_header"],
+                  "timestamp_header": timestamp_header if timestamp_header is not None else defaults["timestamp_header"],
+                  "id_field": id_field if id_field is not None else defaults["id_field"],
+                  "id_header": id_header if id_header is not None else defaults["id_header"]}
+        chosen = {key: (None if value == "" else value) for key, value in chosen.items()}
+        for key in ("signature_header", "timestamp_header", "id_header"):
+            if chosen[key] is not None and not HEADER_NAME.match(chosen[key]):
+                raise SetupError(f"{where}: {key} must be a header name like 'X-Signature'")
+        if chosen["id_field"] is not None and not isinstance(chosen["id_field"], str):
+            raise SetupError(f"{where}: id_field is the name of a top-level field in the event, like 'id'")
+        _accepts(func, ["event"])
+        spec = {"path": path, "verify": verify, "secret": secret, **chosen, "rate": _rates(func, rate),
+                "privilege": _privilege(func, privilege), "summary": summary or (inspect.getdoc(func) or "").split("\n")[0]}
+        if timeout is not None:
+            spec["timeout"] = timeout
+        return registry.add("webhook", func, spec)
     return decorator
 
 

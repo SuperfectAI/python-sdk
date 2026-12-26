@@ -1,7 +1,7 @@
 import time
 import datetime
 import contextvars
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from bson import ObjectId
@@ -18,7 +18,7 @@ class Context:
     request_id: str
     now: datetime.datetime
     deadline: float
-    token: str
+    token: str = field(repr=False)
     event_id: Optional[str] = None
     depth: int = 1
 

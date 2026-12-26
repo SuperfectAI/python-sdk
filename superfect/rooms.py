@@ -590,10 +590,11 @@ class Host:
 def create_app(target: Registry = registry, functions_dir: Optional[str] = None, secret: Optional[str] = None):
     from flask import Flask, request
     from flask_sock import Sock
-    from superfect.runner import DEFAULT_FUNCTIONS_DIR, load_functions
+    from superfect.runner import DEFAULT_FUNCTIONS_DIR, load_functions, require_secret
 
-    load_functions(functions_dir or os.environ.get("SF_FUNCTIONS_DIR", DEFAULT_FUNCTIONS_DIR), target)
     secret = secret if secret is not None else os.environ.get("SANDBOX_INVOKE_SECRET", "")
+    require_secret(secret)
+    load_functions(functions_dir or os.environ.get("SF_FUNCTIONS_DIR", DEFAULT_FUNCTIONS_DIR), target)
     host = Host(target, manifest_hash(target.manifest()))
     app = Flask("superfect.rooms")
     app.config["SOCK_SERVER_OPTIONS"] = {"ping_interval": 25, "max_message_size": 1048576}

@@ -3,7 +3,7 @@ from typing import Any, Callable, Optional, Sequence, Union
 from bson import ObjectId
 
 from superfect import rpc
-from superfect.errors import Conflict, NotFound
+from superfect.errors import Conflict, Invalid, NotFound
 
 Id = Union[ObjectId, str]
 Doc = dict
@@ -58,13 +58,20 @@ class Collection:
     def insert_once(self, doc: Doc, key: Sequence[str], owner: Optional[Id] = None) -> tuple:
         try:
             return self.insert(doc, owner=owner), True
-        except Conflict:
+        except Conflict as e:
+            fields = e.details.get("fields") if isinstance(e.details, dict) else None
+            if not isinstance(fields, list) or not fields or not set(fields) <= set(key):
+                raise
             existing = self.find_one({name: doc.get(name) for name in key})
             if existing is None:
                 raise
             return existing, False
 
     def claim(self, id: Id, field: str, from_value: Any, to_value: Any, changes: Optional[Doc] = None) -> Optional[Doc]:
+        own = (field, f"{field}_changed_at")
+        clashing = sorted(key for key in (changes or {}) if any(key == name or key.startswith(name + ".") for name in own))
+        if clashing:
+            raise Invalid(f"claim can't also change {', '.join(clashing)}", reason="invalid")
         claimed = {}
 
         def take(doc: Doc) -> Optional[Doc]:

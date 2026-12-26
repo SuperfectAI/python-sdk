@@ -96,6 +96,7 @@ How to go from an idea to a working Superfect app, which piece to use for what, 
 | an email to a person | an `emails/<name>.html` template and `mail.send` |
 | file uploads | a `type: media` field |
 | call an outside service | list its host under `egress`, its key under `secrets`, then `requests` and `secrets.get` |
+| receive events from an outside service (payments, GitHub, a partner) | `@webhook`, with its signing secret under `secrets` |
 | a setting that differs per environment | `config` in superfect.yaml and `config.get` |
 | rename, remove or tighten a field on a live app | a migration in `migrations/` |
 
@@ -140,6 +141,7 @@ What isn't available: ticks faster than 30 a second, more than 64 players in a r
 - Every `@route` has a `response` schema, the right `auth`, and a `rate` if it is public or does something costly.
 - `privilege="system"` is used only where it's needed, and those functions check `ctx().viewer` themselves.
 - `after_*` hooks, tasks and jobs are safe to run twice.
+- Events from outside services arrive through `@webhook`, never through a public `@route`.
 - Every outside host is under `egress` and every key under `secrets`; nothing secret is in code, config or logs.
 - `on_user_delete` is right for each resource, with `also:` for fields that point at other people.
 - For a live app: renames, removals and tighter rules come with migrations, and old routes stay until older versions are gone.
@@ -205,6 +207,7 @@ Every feature is off until you turn it on, so a site only runs what it uses. A p
 |---|---|
 | `password_auth` | sign-up, login and password reset with email and password |
 | `google_auth` | sign in with Google |
+| `two_factor` | two-factor sign-in with an authenticator app, which each person can turn on; needs `password_auth` or `google_auth` |
 | `email_verify` | email address verification (on automatically with `password_auth`) |
 | `users_api` | profile endpoints and profile pictures (on automatically with any sign-in) |
 | `settings_api` | per-user settings endpoints (on automatically with any sign-in) |
@@ -352,7 +355,7 @@ With Vite, expose them with `envPrefix: ["VITE_", "SUPERFECT_"]` in `vite.config
 How the site is built and served:
 
 - The build runs `npm ci`, then `npm run build`: include `package-lock.json`. It can download npm packages and nothing else.
-- The API uses `/api/`, `/auth/`, `/realtime`, `/.well-known/` and `/api-docs` on the same domain, so don't put frontend pages there. The one exception is `/auth/callback`, which is yours (see "HTTP API › Sign-in").
+- The API uses `/api/`, `/auth/`, `/hooks/`, `/realtime`, `/.well-known/` and `/api-docs` on the same domain, so don't put frontend pages there. The one exception is `/auth/callback`, which is yours (see "HTTP API › Sign-in").
 - Any other path that isn't a file in `web/dist` gets `index.html`, so client-side routing works with ordinary paths like `/plants/42`.
 - `index.html` is never cached; every other file is cached for a long time, so give them content-hashed names (Vite does by default). Files from the previous release stay available while people still have it open.
 - A failed build holds the deploy back and reports the end of the build output.
@@ -365,14 +368,14 @@ The platform validates everything before deploy and points at the exact file and
 
 ### Outside services
 
-Your functions can only reach the hosts listed under `egress`. Use `requests` (or any library that respects the standard proxy settings) as usual: calls go through Superfect's proxy, which allows `https://` on port 443 and plain `http://` to those hosts, and refuses everything else with `403`. Functions can't reach anything else on the network, including the database.
+To receive events that outside services send to your app, use `@webhook` (Part 4). Your functions can only reach the hosts listed under `egress`. Use `requests` (or any library that respects the standard proxy settings) as usual: calls go through Superfect's proxy, which allows `https://` on port 443 and plain `http://` to those hosts, and refuses everything else with `403`. Functions can't reach anything else on the network, including the database.
 
 ## Part 4: Functions
 
 Put Python modules in `functions/`. A function's name is `<module>.<function>`, such as `plants.water`.
 
 ```python
-from superfect import Response, ctx, db, errors, hook, job, route, task
+from superfect import Response, ctx, db, errors, hook, job, route, task, webhook
 from superfect import Room, channel, room
 ```
 
@@ -419,6 +422,12 @@ Runs when records of a resource change through the API or through `db`.
 
 `before_*` hooks run inside the request (5 second limit). Raise an error to refuse the change; the caller gets that error. Changes they return are validated against the schema. `after_*` hooks are retried if the platform is busy, so make them safe to run twice (`ctx().event_id` is stable across retries).
 
+A `user` hook runs as the person making the write (the viewer), like the API:
+
+- `doc`, `changes` and `original` hold only the fields that person may read. Fields with `read: none` and fields they can't see are left out. Media fields hold the stored key.
+- The changes it returns may only touch fields that person may write: no `write: system` fields, nothing on someone else's record and never the owner (`user_id`). Returning a field with its current value is fine. Anything else fails the whole write with `403 forbidden`, and `details.fields` names the fields.
+- A write made by a `system` function, a job or a webhook has no viewer, so a `user` hook sees only public fields and can't change anything. Use `privilege="system"` for a hook that must fill in server-side fields; it gets the full record.
+
 ```python
 @hook("follows", "before_insert")
 def no_self_follow(doc):
@@ -448,7 +457,44 @@ def resize(input):
 tasks.enqueue(resize, {"plant_id": str(plant["_id"])}, delay_seconds=60)
 ```
 
-The task runs as the viewer who enqueued it, with its own privilege. It may run more than once.
+The task runs as the viewer who enqueued it, with its own privilege. It may run more than once. A task started by a route counts as one level deeper than the route, and a task it enqueues one level deeper again; past 3 levels `tasks.enqueue` fails with `too_deep`, and `after_*` hooks triggered that deep don't run. For long batch work, have a scheduled `@job` pick up the next batch instead of each task enqueuing the next.
+
+### @webhook
+
+Receives events that an outside service sends to your app, such as a payment provider or GitHub. The platform checks the signature against the exact bytes that were sent before your code runs, so forged or changed deliveries never reach it.
+
+```python
+@webhook(path, *, verify, secret, privilege="user", rate=None, signature_header=None,
+         timestamp_header=None, id_field=None, id_header=None, timeout=None, summary="")
+```
+
+- `path`: must start with `/hooks/`, like `/hooks/stripe` or `/hooks/github/pushes`. Served for `POST` only, without sign-in. A webhook can't share a path with a `POST` route.
+- `secret`: the name of the signing secret the service gives you. List it under `secrets` in superfect.yaml.
+- `verify`: how the service signs its deliveries.
+
+| verify | signature header | checks | event id from |
+|---|---|---|---|
+| `"stripe"` | `Stripe-Signature` | Stripe's `t=...,v1=...` signature, at most 5 minutes old | the event's `id` field |
+| `"github"` | `X-Hub-Signature-256` | `sha256=<hex>` of the body | the `X-GitHub-Delivery` header |
+| `"hmac-sha256"` | `X-Signature` | hex HMAC-SHA256 of `"<timestamp>.<body>"` (optionally prefixed `sha256=`), with the timestamp in `X-Timestamp`, at most 5 minutes old | the event's `id` field |
+
+  For another service that signs with HMAC-SHA256, use `"hmac-sha256"` and set `signature_header`, `timestamp_header` (or `""` if the service signs the body alone, without a timestamp), and `id_field` or `id_header` to match what it sends.
+- Your function receives `event`, the parsed JSON body. Add a `headers` argument to also get the request's headers (lower-case names); sign-in, cookie and platform headers are never included.
+- Return nothing (the service gets `200 {"received": true}`), a dict, or `Response(body, status=...)`. Raise an error, or return a status of 300 or more, to have the service retry later.
+- Each event id is handled once: a repeated delivery of an event that was already handled gets `200 {"received": true, "duplicate": true}` without running your code, and one that arrives while the first is still running gets `409` (services retry it). An event that failed can be delivered again. Ids are remembered for 7 days. Without an event id, every delivery runs, so make the function safe to run twice.
+- Webhooks have no viewer, like jobs: a `user` webhook only sees public data, so most need `privilege="system"`.
+- `timeout`: seconds, up to 30 (default 10). Reply quickly; hand slow work to a `@task`.
+- Until the secret is set, deliveries get `503` with reason `webhook_not_configured`. A missing or wrong signature gets `401` with reason `bad_signature`.
+
+```python
+@webhook("/hooks/stripe", verify="stripe", secret="STRIPE_WEBHOOK_SECRET", privilege="system")
+def stripe_event(event):
+    if event["type"] == "checkout.session.completed":
+        session = event["data"]["object"]
+        db.orders.update(session["client_reference_id"], {"status": "paid"})
+```
+
+Give the service the full address, such as `https://<your app>/hooks/stripe`.
 
 ### channel
 
@@ -609,7 +655,7 @@ The current call's context:
 ### Limits
 
 - Requests and replies: 1 MB.
-- Route timeout: 10 s by default, 30 s at most. Hooks: 5 s.
+- Route and webhook timeout: 10 s by default, 30 s at most. Hooks: 5 s.
 - Functions calling the API that calls functions: 3 levels at most.
 - Rooms: 30 ticks a second, 64 players, 60 inputs a second per player, 1 KB per input, 16 KB per snapshot, 6 hours per match.
 
@@ -634,7 +680,7 @@ db.plants.count(where=None)                        # int
 
 - `where`: a filter document: `{"name": "Fern"}`, `{"likes": {"$gte": 10}}`, `{"$or": [...]}`. Operators: `$eq $ne $gt $gte $lt $lte $in $nin $exists $not $all $size $elemMatch $regex $options $and $or $nor`.
 - `sort`: `[["_created", -1], ["_id", -1]]`, at most 3 fields.
-- As a `user` function you may filter and sort on `_id`, `_created`, `_updated`, `user_id`, and fields readable by `public` or `signed_in`. To filter on owner-only or choice fields, include `{"user_id": ctx().viewer}`. Fields with `read: none` need `privilege="system"`.
+- As a `user` function you may filter and sort on `_id`, `_created`, `user_id`, fields readable by `public`, and (when someone is signed in) fields readable by `signed_in`. To filter on `_updated`, owner-only or choice fields, include `{"user_id": ctx().viewer}`. Fields with `read: none` need `privilege="system"`.
 - To page, filter on the last record you got: `{"_created": {"$lt": last["_created"]}}`.
 
 ### Writing
@@ -646,7 +692,7 @@ db.plants.delete(id, if_match=None)          # True
 ```
 
 - As `user`, writes behave like the public API for the viewer: they must own the record, `write: system` fields are refused, values are validated and media keys checked. Someone else's record gives `NotFound`.
-- As `system`, `insert(doc, owner=user_id)` creates a record for that person; without `owner` the record has none. System writes may set any field and change any record, and are still validated.
+- As `system`, `insert(doc, owner=user_id)` creates a record for that person; without `owner` the record has none. System writes may set any field and change any record, and are still validated. A media field must hold a key from `storage.upload_url` or the upload endpoint for the record's owner (or `""`); anything else is refused with `Invalid`.
 - `if_match=record["_etag"]` makes the write fail with `Conflict` (reason `changed`) if someone changed the record since you read it.
 - Hooks run for these writes too.
 
@@ -662,13 +708,13 @@ db.counters.mutate(id, lambda doc: {"value": doc["value"] + 1})
 record, created = db.invites.insert_once({"code": code, "email": email}, key=["code"])
 ```
 
-`insert_once` needs a unique index on the key fields. It returns the existing record if one already matches.
+`insert_once` needs a unique index on the key fields. It returns the existing record, with `created` `False`, only when the clash is on those key fields; a clash on any other unique index raises `Conflict` as usual.
 
 ```python
 job = db.jobs.claim(id, "status", "queued", "running", {"started_at": ctx().now})
 ```
 
-`claim` moves a field from one value to another only if it still has the first value. It returns the record, or `None` if someone else claimed it.
+`claim` moves a field from one value to another only if it still has the first value. It returns the record, or `None` if someone else claimed it. The extra changes can't include the claimed field itself (that raises `Invalid`).
 
 ### Uploads
 
@@ -745,9 +791,12 @@ from superfect import users
 
 users.profiles([id1, id2])        # {id: {"user_id", "username", "first_name", ... public fields}}
 users.notify(user_id, "Watered!", "Ada watered your fern", link="/plants/123")
+users.has_two_factor(user_id)     # True when they turned on two-factor sign-in
 ```
 
-Needs the `notifications` feature. `notify` creates an in-app notification, sends web push when push is on, and includes it in email digests.
+`has_two_factor` is `False` when the `two_factor` feature is off. Use it to require two-factor sign-in for sensitive roles, such as admins: refuse with `errors.Forbidden(..., reason="two_factor_required")` and point them to the setup screen.
+
+`notify` needs the `notifications` feature. `notify` creates an in-app notification, sends web push when push is on, and includes it in email digests.
 
 ### config
 
@@ -856,8 +905,13 @@ Every error the frontend sees has this shape:
 | `invalid_filter` | a `where` or `sort` uses a field or operator you can't use |
 | `changed` | someone changed the record since you read it (`if_match`) |
 | `busy` | `mutate` kept losing to other writers |
-| `conflict` | a unique value is already taken |
+| `conflict` | a unique value is already taken; `details.fields` names the unique index's fields |
+| `reauth_required` | 403: turning two-factor sign-in on or off, or new recovery codes, need a sign-in from the last 10 minutes; ask the person to sign in again |
 | `rate_limited` | too many requests; wait and retry |
+| `bad_code` | a two-factor code is wrong, too old or already used |
+| `challenge_expired` | a two-factor sign-in took longer than 5 minutes or had 5 wrong codes; sign in again |
+| `already_enabled`, `not_enabled`, `no_setup`, `setup_changed` | a two-factor call doesn't fit the current state: it's already on, it's off, `setup` wasn't called first, or `setup` was called again in another tab (start over) |
+| `storage_full` | 507: the app has used all of its storage. Creating, changing and uploading are refused until space is freed or the owner upgrades; reading and deleting still work. Show the message to the person as it is. |
 | `update_required` | 426: the page is on a release that's no longer served; reload it |
 | `payload_too_large` | more than 1 MB |
 | `unknown_resource` | `db.<name>` isn't declared in resources/ |
@@ -869,8 +923,11 @@ Every error the frontend sees has this shape:
 | `no_presence` | `realtime.members` on a channel without `presence=True` |
 | `unknown_room` | `rooms.create`, `rooms.get` or a join names a room that isn't declared with `@room` |
 | `room_exists` | `rooms.create` with an id that's already taken |
-| `too_deep` | functions triggered each other more than 3 levels deep |
-| `bad_response` | a route returned something that doesn't match its `response` schema, or a hook returned invalid changes |
+| `bad_signature` | 401: a webhook delivery's signature is missing, wrong or too old |
+| `webhook_not_configured` | 503: the webhook's signing secret hasn't been set yet |
+| `in_progress` | 409: the same webhook event is still being handled; the service retries it |
+| `too_deep` | functions triggered each other more than 3 levels deep, counting tasks they enqueue and `after_*` hooks their writes trigger |
+| `bad_response` | a route returned something that doesn't match its `response` schema, or a hook returned invalid changes (including a media key that isn't an upload for the record's owner) |
 | `function_failed` | your code raised an unexpected exception (500); in dev and preview the traceback is in `details` |
 | `sandbox_unavailable`, `sandbox_busy`, `runtime_unavailable` | the platform is restarting or overloaded; retry |
 
@@ -882,21 +939,40 @@ What your frontend calls. Send `Authorization: Bearer <access_token>` when signe
 
 | call | body | notes |
 |---|---|---|
-| `POST /auth/signup` | `email, password, first_name?, last_name?` | 201 with tokens |
+| `POST /auth/signup` | `email, password, first_name?, last_name?` | 201 with tokens; passwords are 8 characters to 72 bytes (about 72 letters, fewer with accents or emoji) |
 | `POST /auth/login` | `email, password` | `access_token` (15 min), `refresh_token` (30 days) |
 | `POST /auth/token/refresh` | `refresh_token` | new pair; the old refresh token stops working |
 | `POST /auth/logout` | `refresh_token` | |
 | `POST /auth/logout-all` | | ends every session |
 | `POST /auth/password/forgot` | `email` | emails a reset link |
-| `POST /auth/password/reset` | `token, password` | |
-| `POST /auth/password/change` | `current_password, new_password` | |
+| `POST /auth/password/reset` | `token, new_password` | |
+| `POST /auth/password/change` | `current_password, new_password` | new tokens; every other session ends and unused reset links stop working |
 | `POST /auth/email/verify/request` | | |
 | `POST /auth/email/verify/confirm` | `token` | |
 | `GET /auth/oauth/google` | | starts Google sign-in (see below) |
 | `POST /auth/oauth/google/exchange` | `pickup` | tokens, like login |
-| `POST /auth/account/delete` | `password` (or `confirm: "DELETE"` for Google accounts) | applies `on_user_delete` |
+| `POST /auth/two-factor/verify` | `challenge, code` | finishes a sign-in that asked for a code (see below) |
+| `POST /auth/account/delete` | `password` (or `confirm: "DELETE"` for Google accounts, within 10 minutes of signing in; refreshing tokens doesn't count) | applies `on_user_delete`; removes the profile picture and uploads |
 
 Tokens come back as `{access_token, refresh_token, token_type: "Bearer", ...}`. Refresh the access token before it expires; when a refresh fails with 401, the person has to sign in again.
+
+#### Two-factor sign-in
+
+With the `two_factor` feature, each person can protect their account with an authenticator app (such as Google Authenticator, 1Password or Authy). Build these screens:
+
+| call | body | answer |
+|---|---|---|
+| `GET /auth/two-factor` | | `{enabled, recovery_codes_left}` |
+| `POST /auth/two-factor/setup` | | `{secret, otpauth_url}`: show `otpauth_url` as a QR code and `secret` as text to type in |
+| `POST /auth/two-factor/enable` | `code` | `{enabled: true, recovery_codes: [10 codes], access_token, refresh_token}`: show the codes once and ask the person to save them |
+| `POST /auth/two-factor/disable` | `code` (from the app, or a recovery code) | `{enabled: false, access_token, refresh_token}` |
+| `POST /auth/two-factor/recovery-codes` | `code` (from the app) | `{recovery_codes}`: new codes; the old ones stop working |
+
+`setup`, `enable`, `disable` and `recovery-codes` need a sign-in from the last 10 minutes (refreshing tokens doesn't count). Otherwise they answer `403` with reason `reauth_required`: sign the person in again, then retry. Turning two-factor sign-in on or off signs the person out everywhere, this tab included, and returns new tokens: save them in place of the old ones.
+
+Once it's on, `POST /auth/login`, `POST /auth/oauth/google/exchange` and `POST /auth/email/verify/confirm` answer `{two_factor_required: true, challenge}` instead of tokens. Ask for the 6-digit code from the app (or a recovery code, such as `k7mp-4qxz`) and send `POST /auth/two-factor/verify` with `challenge` and `code` to get the tokens. A challenge lasts 5 minutes and allows 5 tries; after `challenge_expired`, start the sign-in again. Each app code works once, and each recovery code works once.
+
+Draw the QR code in the browser with a library such as `qrcode`; never send the secret anywhere else. Someone who lost both their phone and their recovery codes has to ask the app's owner, who can turn it off for them from the Superfect dashboard.
 
 #### Pages your frontend provides
 
@@ -925,7 +1001,7 @@ For a resource `plants` with all methods:
 | `DELETE /api/v1/plants/<id>` | send header `If-Match: <_etag>` |
 | `POST /api/v1/plants/action/media-upload-url` | `field, content_type, content_length` → `upload_url, key` |
 
-Lists come back as `{"_items": [...], "_meta": {"page", "max_results", "total"}}`; `max_results` is at most 50 (default 25). Records carry `_id`, `_created`, `_updated`, `_etag` and the fields you may see. `where` uses the same filters as `db.find` (see "Data › Reading"); `sort` is a field name, with `-` for newest first.
+Lists come back as `{"_items": [...], "_meta": {"page", "max_results", "total"}}`; `max_results` is at most 50 (default 25). Records carry `_id`, `_created`, `_updated`, `_etag` and the fields you may see. `where` uses the same filters as `db.find` (see "Data › Reading"); `sort` is a field name, with `-` for newest first. `?projection=` isn't supported (400); every record comes back with the fields you may see.
 
 With `shared_views: true`, other people's records are read here, showing only the fields they may see:
 
@@ -960,7 +1036,7 @@ Profiles have `username`, `first_name`, `last_name`, `bio` and `profile_picture_
 
 ### Your routes
 
-Every `@route` is served at its path, with the auth, rate limit and validation you declared. API docs are at `/api-docs` when the `swagger` feature is on.
+Every `@route` is served at its path, with the auth, rate limit and validation you declared. Every `@webhook` is served at its path for `POST`. API docs are at `/api-docs` when the `swagger` feature is on.
 
 ### Realtime
 
