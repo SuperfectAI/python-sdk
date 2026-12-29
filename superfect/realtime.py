@@ -13,3 +13,7 @@ def push_to_user(user_id, event: str, data: Any) -> bool:
 
 def members(channel: str) -> list:
     return list(rpc.call("realtime.members", channel=channel)["members"])
+
+
+def recheck(channel: str) -> bool:
+    return bool(rpc.call("realtime.recheck", channel=channel)["sent"])

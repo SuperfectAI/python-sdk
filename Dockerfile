@@ -2,9 +2,12 @@ FROM python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b87
 
 RUN addgroup -g 1000 app && adduser -u 1000 -G app -D app
 
-COPY pyproject.toml /opt/superfect/sdk/
+COPY pyproject.toml requirements.lock requirements-build.lock /opt/superfect/sdk/
 COPY superfect/ /opt/superfect/sdk/superfect/
-RUN pip install --no-cache-dir /opt/superfect/sdk
+RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/superfect/sdk/requirements-build.lock \
+    && pip install --no-cache-dir --require-hashes --no-build-isolation -r /opt/superfect/sdk/requirements.lock \
+    && pip install --no-cache-dir --no-index --no-deps --no-build-isolation /opt/superfect/sdk \
+    && pip uninstall -q -y hatch-requirements-txt hatchling pathspec pluggy setuptools tomlkit trove-classifiers
 
 COPY --from=project . /opt/project
 RUN if [ -f /opt/project/requirements.txt ]; then pip install --no-cache-dir -r /opt/project/requirements.txt; fi

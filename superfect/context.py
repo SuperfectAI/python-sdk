@@ -21,10 +21,16 @@ class Context:
     token: str = field(repr=False)
     event_id: Optional[str] = None
     depth: int = 1
+    signed_in_at: Optional[datetime.datetime] = None
 
     @property
     def signed_in(self) -> bool:
         return self.viewer is not None
+
+    def recently_signed_in(self, minutes: float = 10) -> bool:
+        if self.signed_in_at is None:
+            return False
+        return datetime.datetime.now(datetime.timezone.utc) - self.signed_in_at <= datetime.timedelta(minutes=minutes)
 
     @property
     def system(self) -> bool:
@@ -36,12 +42,15 @@ class Context:
     @classmethod
     def from_wire(cls, data: dict) -> "Context":
         viewer = data.get("viewer")
+        stamp = data.get("signed_in_at")
+        valid = isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and viewer
         return cls(
             kind=data["kind"], name=data["name"],
             viewer=viewer if isinstance(viewer, ObjectId) else (ObjectId(viewer) if viewer else None),
             privilege=data.get("privilege", "user"), request_id=data.get("request_id", ""),
             now=data["now"], deadline=float(data["deadline"]), token=data["token"],
             event_id=data.get("event_id"), depth=int(data.get("depth", 1)),
+            signed_in_at=datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc) if valid else None,
         )
 
 

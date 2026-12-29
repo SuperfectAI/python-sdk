@@ -103,8 +103,10 @@ How to go from an idea to a working Superfect app, which piece to use for what, 
 ### The frontend
 
 - Sign in with `/auth/login` or `/auth/signup` (or Google), keep the `access_token` and `refresh_token`, and send `Authorization: Bearer <access_token>`. Refresh before the access token expires (15 minutes).
+- Keep the session in `localStorage` under `superfect_session`, as JSON with `access_token` (and `refresh_token`), and read it when the page loads. Screenshots taken as a test user (the MCP `screenshot` tool's `as_user`) open the page with that key already set to the test user's session, with an `access_token` only, so the page shows what that person sees. Treat a missing `refresh_token` as a session that ends when the access token does.
+- Call `/auth/` on the app's own address with `fetch`'s default `credentials` (never `"omit"`), so the browser keeps the device cookie that lets it sign in while someone else is guessing the password (see "HTTP API › Sign-in").
 - Build the pages for email links and the end of Google sign-in: `/verify-email`, `/password-reset`, `/auth/callback`, `/settings/notifications`.
-- To change or delete a record, send the `_etag` you read as `If-Match`. A 412 or `changed` error means someone else changed it first: read it again.
+- To change or delete a record, send the `_etag` you read as `If-Match`. A 412 `changed` error means someone else changed it first: read it again.
 - Send `X-Release` on every request. Reload when the response's `X-Release` differs and it won't interrupt the person, when the websocket sends `{op: "release"}`, and immediately on `426 update_required`.
 - Show `_error.message` to people, and use `_error.reason` and `_issues` in code.
 - On the websocket: authenticate first, join channels or a room, match replies by `ref`, and reconnect and join again when the socket closes.
@@ -201,7 +203,7 @@ audiences:                      # groups of people, used in read rules
 
 #### features
 
-Every feature is off until you turn it on, so a site only runs what it uses. A project with no features, resources or functions is a static site and gets no backend at all.
+Every feature is off until you turn it on, so a site only runs what it uses. A project with no resources, functions, migrations or features (other than `swagger`) is a static site and gets no backend at all: only its web pages are served, it never sleeps and uses no awake hours, and the API paths answer 404. The backend starts at the first deploy after you add one of those.
 
 | feature | what it gives you |
 |---|---|
@@ -224,6 +226,8 @@ Set an automatic feature to `false` to turn it off, such as `email_verify: false
 #### config
 
 Types: `string`, `integer`, `number`, `boolean`, `list` (comma-separated in the environment). `required: true` without a default stops the app from starting until it's set. Read with `superfect.config.get("MAX_PLANTS")`.
+
+The app's owner sets the values in the Superfect dashboard, separately for the live app and the dev preview; you can't set them from code or `./superfect`. Add a `description` to each setting: the owner sees it next to the value. A value must fit its type (an integer is plain digits, a boolean is true/false, yes/no, on/off or 1/0), and saving one restarts the app in that environment. The names `SECRET_KEY` and `NAME` are taken by the platform. When you add a required setting without a default, ask the owner to set it for the dev preview before you deploy, and for the live app before they publish: until it has a value, `./superfect deploy` stops with a message naming it and publishing refuses to begin.
 
 #### audiences
 
@@ -259,6 +263,8 @@ indexes:
   newest: {keys: {user_id: 1, _created: -1}}
   one_name_each: {keys: {user_id: 1, name: 1}, unique: true}
 on_user_delete: cascade         # cascade | anonymize | keep, or {action: cascade, also: [field]}
+limits:
+  create: [120/minute, 5000/hour]   # how many each person may create; default 60/minute and 1000/hour
 ```
 
 #### access
@@ -290,6 +296,21 @@ What happens to a person's records when they delete their account.
 - `keep`: keep them as they are.
 - `also: [field]` applies the same action to records whose objectid field points at the deleted person, such as `followed_user_id`. For `anonymize` those fields need `nullable: true`.
 
+#### limits
+
+How many records of this resource can be created in a row, so one script can't fill up your app:
+
+```yaml
+limits:
+  create: [120/minute, 5000/hour]           # each signed-in person
+  create_signed_out: [30/minute, 600/hour]  # each address, for routes called without signing in
+```
+
+- Without `limits`, each signed-in person can create 60 a minute and 1000 an hour of each resource. Records created by routes called without signing in count per address: 30 a minute and 600 an hour. Many people can share one address (a school, an office, a phone network); IPv6 addresses in the same /64 network count as one.
+- They count records made with `POST /api/v1/<name>`, and records your functions create (`db.<name>.insert`) while handling a route call or a channel's `authorize`, `on_join` or `on_publish`. Jobs, tasks, hooks, webhooks, migrations and test users never count, and neither does a create that fails (for example on a unique index).
+- Going over answers 429 with reason `rate_limited` and `details.retry_after` (seconds to wait). Inside a function, `db.<name>.insert` raises it; the caller gets the same error unless you catch it.
+- A rate looks like a route's `rate`: `30/minute`, or a list like `[60/minute, 1000/hour]` (`second`, `minute`, `hour` or `day`). Raise it for things people really make in bulk, like strokes in a drawing app; lower it for things that should be rare, like reports or invitations.
+
 ### emails/
 
 Templates override built-in ones with the same name (`welcome.html`, `verify_email.html`, `password_reset.html`, `account_exists.html`, `notification.html`, `digest.html`) or add new ones for `superfect.mail.send`. Extend the layout:
@@ -320,6 +341,8 @@ steps:
 | `copy: {resource, from, to}` | copies `from` into `to` where `to` is missing; `from` is kept | right after deploy |
 | `rename: {resource, from, to}` | copies `from` into `to` right after deploy, then removes `from` once no one uses an older version | both |
 | `drop: {resource, field}` | removes `field` once no one uses an older version | later |
+
+You don't have to wait for a step to finish. From the moment the release is live, records the step hasn't reached yet read, filter and sort as if it had: `to` shows `from`'s value, and an `add_default` field shows its value. While an older version is still in use, changes it makes to `from` reach `to` too, and with `rename` changes to `to` are written back to `from` until `from` is removed, so both versions see every edit. Rolling back keeps every change as well: when a newer release that was rolled back goes live again, its steps run again for the records changed in between, and `backfill` calls your task again for them. So a `backfill` task must work the field out from the record itself, and may run more than once for the same record.
 
 Rules the platform checks:
 
@@ -359,6 +382,7 @@ How the site is built and served:
 - Any other path that isn't a file in `web/dist` gets `index.html`, so client-side routing works with ordinary paths like `/plants/42`.
 - `index.html` is never cached; every other file is cached for a long time, so give them content-hashed names (Vite does by default). Files from the previous release stay available while people still have it open.
 - A failed build holds the deploy back and reports the end of the build output.
+- Until the app has a `web/` build, a browser that opens a page at its address gets a short "No pages yet" page with status 404. The API paths answer as usual.
 
 In dev you run the frontend yourself (`npm run dev`, port 5173), with `SUPERFECT_API_URL=http://localhost:8080`; the API accepts requests from `http://localhost:5173`, `http://localhost:4173` and `http://localhost:3000`. Never put secrets in the frontend: everything in it is public.
 
@@ -372,7 +396,7 @@ To receive events that outside services send to your app, use `@webhook` (Part 4
 
 ## Part 4: Functions
 
-Put Python modules in `functions/`. A function's name is `<module>.<function>`, such as `plants.water`.
+Put Python modules in `functions/`. A function's name is `<module>.<function>`, such as `plants.water`. Code that several modules share goes in a module whose name starts with `_`, such as `functions/_pricing.py`, imported with `from functions._pricing import quote`; modules starting with `_` are loaded only when another module imports them.
 
 ```python
 from superfect import Response, ctx, db, errors, hook, job, route, task, webhook
@@ -389,7 +413,7 @@ from superfect import Room, channel, room
 - `path`: like `/api/v1/plants/<plant_id>/water`. `<name>` segments become arguments. Paths under `/auth`, `/_dev`, `/health`, `/realtime`, `/api-docs`, `/static`, `/rpc` and `/.well-known` are reserved.
 - `methods`: `"GET"`, `"POST"`, `"PUT"`, `"PATCH"`, `"DELETE"`, or a list.
 - `auth`: `True` (signed in), `"optional"`, or `False`.
-- `rate`: `"30/minute"` (per IP), `("30/minute", "user")`, or a list of those.
+- `rate`: `"30/minute"` (per IP address; IPv6 addresses in the same /64 network count as one), `("30/minute", "user")`, or a list of those.
 - `body` and `query`: field schemas (same keys as resource fields). The platform validates them before your code runs and passes `body=`/`query=`. GET and DELETE can't have a body.
 - `response`: required. The schema of the object you return; extra or wrong fields fail the request with 502. Return a dict, or `Response(body, status=201)`.
 - `timeout`: seconds, up to 30 (default 10).
@@ -435,6 +459,15 @@ def no_self_follow(doc):
         raise errors.Invalid("You can't follow yourself", reason="self_follow")
 ```
 
+`@hook("users", "sessions_ended", privilege="system")` runs in the background whenever every sign-in of one person ends at once: they sign out everywhere, change or reset their password, turn two-factor sign-in on or off, are disabled, or delete their account. Use it to close access your app gave out itself, such as links or sessions on another service. `doc` is `{"user_id": ObjectId, "reason": ...}` with `reason` one of `logout`, `password_changed`, `two_factor_changed`, `suspended` or `account_deleted`. It has no viewer, so it must use `privilege="system"`. Like `after_*` hooks it is retried if the platform is busy, so make it safe to run twice. An error it raises isn't retried: when the other service is down, try again later with `tasks.enqueue(..., delay_seconds=60)`. With `account_deleted`, the person's records are being deleted or anonymized while it runs.
+
+```python
+@hook("users", "sessions_ended", privilege="system")
+def close_share_links(doc):
+    for link in db.share_links.find({"user_id": doc["user_id"]}, limit=100):
+        db.share_links.delete(link["_id"])
+```
+
 ### @job
 
 ```python
@@ -443,7 +476,7 @@ def morning_reminders():
     ...
 ```
 
-Five-field cron, in UTC. Jobs have no viewer, so a `user` job only sees public data; most jobs need `privilege="system"`.
+Five-field cron, in UTC. Jobs have no viewer, so a `user` job only sees public data; most jobs need `privilege="system"`. On Free, a live app that is asleep wakes about 5 minutes before a job is due and goes back to sleep about 15 minutes later; that time counts toward its awake hours, and once they're used up the app stays asleep and its jobs don't run until the hours start again next month.
 
 ### @task
 
@@ -457,7 +490,7 @@ def resize(input):
 tasks.enqueue(resize, {"plant_id": str(plant["_id"])}, delay_seconds=60)
 ```
 
-The task runs as the viewer who enqueued it, with its own privilege. It may run more than once. A task started by a route counts as one level deeper than the route, and a task it enqueues one level deeper again; past 3 levels `tasks.enqueue` fails with `too_deep`, and `after_*` hooks triggered that deep don't run. For long batch work, have a scheduled `@job` pick up the next batch instead of each task enqueuing the next.
+The task runs as the viewer who enqueued it, with its own privilege. It may run more than once. It runs the code of the release that enqueued it, so a task enqueued by someone on an older version still matches that version's data. If that release is retired before the task runs, or the app is rolled back to a release older than the one that enqueued it, the task doesn't run. A task started by a route counts as one level deeper than the route, and a task it enqueues one level deeper again; past 3 levels `tasks.enqueue` fails with `too_deep`, and `after_*` hooks triggered that deep don't run. For long batch work, have a scheduled `@job` pick up the next batch instead of each task enqueuing the next.
 
 ### @webhook
 
@@ -541,7 +574,9 @@ Handlers, all optional, each run as the person joining or sending:
 - `@<channel>.authorize def f(channel_id)`: return `True` to let them in.
 - `@<channel>.on_join def f(channel_id)`: whatever it returns is sent to the joiner as `state`. Raise an error to refuse the join. While it runs, the joiner isn't in `members` yet.
 - `@<channel>.on_publish def f(channel_id, data)`: return the message to send (you can change it), `None` to drop it quietly, or raise an error to tell the sender why.
-- `@<channel>.on_leave def f(channel_id, reason)`: `reason` is `"leave"` or `"disconnect"`. It runs after they've gone; it can't be refused, and isn't guaranteed if a server crashes.
+- `@<channel>.on_leave def f(channel_id, reason)`: `reason` is `"leave"`, `"disconnect"` or `"removed"`. It runs after they've gone; it can't be refused, and isn't guaranteed if a server crashes.
+
+People stay in a channel only while they could still join it. With `authorize="can_read:<resource>"`, the platform checks again within seconds when the record changes or is deleted, and when records behind an audience the resource uses change (someone leaves a group, a block is added). Whoever can't read the record anymore is removed: they get `{op: "left", channel, reason: "removed"}` and `on_leave` runs with `"removed"`. An `@<channel>.authorize` function doesn't rerun by itself: after a change that should remove people, call `realtime.recheck("<name>:<id>")` and it runs again for everyone in that channel. When someone's session ends (signing out everywhere, a password change, a suspended or deleted account), their connection closes.
 
 Every message goes through `on_publish`, so keep it quick. For fast streams, give the channel a `publish_schema` and no `on_publish`: the shape is checked without running your code. Channel names are lowercase letters, digits and `_`; `user` is taken by the platform.
 
@@ -646,6 +681,8 @@ The current call's context:
 - `request_id`: the request's id.
 - `event_id`: stable for one hook or task event across retries.
 - `remaining()`: seconds left before the deadline.
+- `signed_in_at`: in a route, when the viewer last signed in with a password, Google or a two-factor code (UTC; refreshing tokens doesn't count), otherwise `None`.
+- `recently_signed_in(minutes=10)`: whether that was within the last `minutes`, by the real clock (test clocks don't move it). Use it to guard sensitive routes: refuse with `errors.Forbidden(..., reason="reauth_required")`, and have the frontend sign the person in again, then retry.
 
 ### privilege
 
@@ -657,6 +694,7 @@ The current call's context:
 - Requests and replies: 1 MB.
 - Route and webhook timeout: 10 s by default, 30 s at most. Hooks: 5 s.
 - Functions calling the API that calls functions: 3 levels at most.
+- New records: 60 a minute and 1000 an hour per person for each resource unless the resource sets `limits` (see "Project files › resources").
 - Rooms: 30 ticks a second, 64 players, 60 inputs a second per player, 1 KB per input, 16 KB per snapshot, 6 hours per match.
 
 ## Part 5: Data
@@ -748,6 +786,7 @@ realtime.publish(f"garden:{garden_id}", {"event": "watered", "plant_id": "..."})
 realtime.push_to_user(user_id, "plant_thirsty", {"plant_id": "..."})
 realtime.members(f"garden:{garden_id}")
 # [{"id": "...", "username": "..."}]
+realtime.recheck(f"garden:{garden_id}")   # check everyone in the channel again; whoever fails is removed
 ```
 
 Needs `features: {realtime: true}`. Channels are `<name>:<id>`, and `<name>` must be declared with `channel` (see "Functions › channel"); `user:<id>` is built in (each person's own channel). Messages are at most the channel's `max_bytes` (4 KB by default).
@@ -790,6 +829,8 @@ mail.send("thirsty.html", user_id, "Your plant needs water", plant_name="Fern")
 
 Sends `emails/thirsty.html` to a user by id. You never see or choose email addresses.
 
+Emails go out in the background. `mail.send` returns as soon as the email is queued and answers the same whether or not it is delivered, so don't tell people an email "arrived". To protect everyone's mail, an app sends at most 500 emails an hour (more wait for the next hour) and at most 20 a day to the same person (more are dropped). Emails are never sent to an address that bounced, complained or was blocked before, nor to addresses ending in `.test`, `.invalid`, `.example`, `.localhost` or `.local`. Each one that isn't sent shows in the logs as `email_refused` with the domain and a reason: `email_person_limit`, `email_suppressed`, `email_address_invalid` or `email_rejected` (`email_deferred` with `email_hour_limit` for the ones that wait). Sign-up, password reset and email verification count towards the same limits.
+
 ### users
 
 ```python
@@ -798,11 +839,14 @@ from superfect import users
 users.profiles([id1, id2])        # {id: {"user_id", "username", "first_name", ... public fields}}
 users.notify(user_id, "Watered!", "Ada watered your fern", link="/plants/123")
 users.has_two_factor(user_id)     # True when they turned on two-factor sign-in
+users.email_verified(user_id)     # True once they confirmed their email address
 ```
+
+`email_verified` turns `True` when the person opens the verification link, resets their password from an email, or signs in with Google (which confirmed the address already). Use it to hold back actions that cost you money or reach other people, such as sending invitations, until the address is confirmed: refuse with `errors.Forbidden(..., reason="email_unverified")` and point them to the verification email (`POST /auth/email/verify/request` sends a new one).
 
 `has_two_factor` is `False` when the `two_factor` feature is off. Use it to require two-factor sign-in for sensitive roles, such as admins: refuse with `errors.Forbidden(..., reason="two_factor_required")` and point them to the setup screen.
 
-`notify` needs the `notifications` feature. `notify` creates an in-app notification, sends web push when push is on, and includes it in email digests.
+`notify` needs the `notifications` feature. `notify` creates an in-app notification, sends web push when push is on, and includes it in email digests. A notification has `title`, `message`, `link` (a path in your app, like `/plants/123`, or `null`), `dismissed` and `_created`. While one with the same title and message is still showing (not dismissed), `notify` returns that one instead of adding another.
 
 ### config
 
@@ -823,6 +867,8 @@ secrets.get("OPTIONAL_KEY", "")   # default when it hasn't been set
 ```
 
 Only names listed under `secrets` in superfect.yaml are available; any other name raises `NotFound` with reason `unknown_secret`. Values are set in the Superfect dashboard and never appear in your code's environment, so call `secrets.get` inside your functions (not at import time). A value is cached for a minute. Never log a secret or return it from a route.
+
+`secrets.get` returns `None` (or the default) while a secret hasn't been set. When a route can't work without it, raise `errors.Unavailable` with a message the person can act on, like `raise errors.Unavailable("Payments aren't set up yet", reason="payments_not_set_up")`.
 
 ### log
 
@@ -904,20 +950,30 @@ Every error the frontend sees has this shape:
 | reason | meaning |
 |---|---|
 | `unauthorized` | not signed in, or the session ended |
+| `wrong_password` | 401 at sign-in: the email and password don't match (the message doesn't say which). Also when the password sent to confirm something is wrong: 422 from `/auth/password/change`, 403 from `/auth/account/delete` |
+| `email_taken` | 409: sign-up with an email that already has an account; offer to sign in or reset the password |
+| `username_taken` | 409: another person already has that username |
+| `bad_token` | 401: a password reset, email verification or Google sign-in link is wrong, expired or already used; offer to send a new one |
+| `other_browser` | 403: a Google sign-in, or a sign-up link from an email, was finished in a different browser from the one that started it. Nothing was signed in or used up: say "Finish in the browser where you started" |
+| `account_disabled` | 403: the account is suspended or deleted |
+| `no_password` | 422: the account signs in with Google, so there's no password to change |
 | `forbidden` | signed in but not allowed |
 | `not_found` | missing, or not visible to this person |
 | `not_allowed` | that method isn't enabled for the resource |
 | `invalid` | fields aren't valid; see `_issues` |
+| `bad_body` | 422: the body isn't a JSON object |
 | `invalid_filter` | a `where` or `sort` uses a field or operator you can't use |
-| `changed` | someone changed the record since you read it (`if_match`) |
+| `changed` | 412 (or 409 from `if_match` in functions): someone changed the record since you read it |
+| `if_match_required` | 428: a change or delete was sent without `If-Match` |
 | `busy` | `mutate` kept losing to other writers |
 | `conflict` | a unique value is already taken; `details.fields` names the unique index's fields |
-| `reauth_required` | 403: turning two-factor sign-in on or off, or new recovery codes, need a sign-in from the last 10 minutes; ask the person to sign in again |
-| `rate_limited` | too many requests; wait and retry |
+| `reauth_required` | 403: turning two-factor sign-in on or off, new recovery codes, deleting a Google account, and routes that check `ctx().recently_signed_in()` need a recent sign-in; ask the person to sign in again |
+| `rate_limited` | too many requests, or too many new records (see `limits` in resources); wait and retry. `details.retry_after` says how many seconds, when it's there |
+| `sign_in_paused` | 429 from `/auth/login` or `/auth/two-factor/verify`: the account had 10 wrong passwords or codes within an hour, so browsers that haven't signed in to it before must wait. The message says how many minutes, and that resetting the password works straight away (or just to wait, for an account without a password); `Retry-After` and `details.retry_after` give the seconds. Show the message with a link to reset the password |
 | `bad_code` | a two-factor code is wrong, too old or already used |
 | `challenge_expired` | a two-factor sign-in took longer than 5 minutes or had 5 wrong codes; sign in again |
 | `already_enabled`, `not_enabled`, `no_setup`, `setup_changed`, `two_factor_changed` | a two-factor call doesn't fit the current state: it's already on, it's off, `setup` wasn't called first, `setup` was called again in another tab (start over), or two-factor sign-in was turned off or reset while new recovery codes were being made (no codes were saved; reload its state) |
-| `storage_full` | 507: the app has used all of its storage. Creating, changing and uploading are refused until space is freed or the owner upgrades; reading and deleting still work. Show the message to the person as it is. |
+| `storage_full` | 507: the app has used all of its storage. Creating, changing and uploading are refused until enough is deleted to make room; reading and deleting still work. Show the message to the person as it is. |
 | `update_required` | 426: the page is on a release that's no longer served; reload it |
 | `payload_too_large` | more than 1 MB |
 | `unknown_resource` | `db.<name>` isn't declared in resources/ |
@@ -935,7 +991,8 @@ Every error the frontend sees has this shape:
 | `too_deep` | functions triggered each other more than 3 levels deep, counting tasks they enqueue and `after_*` hooks their writes trigger |
 | `bad_response` | a route returned something that doesn't match its `response` schema, or a hook returned invalid changes (including a media key that isn't an upload for the record's owner) |
 | `function_failed` | your code raised an unexpected exception (500); in dev and preview the traceback is in `details` |
-| `sandbox_unavailable`, `sandbox_busy`, `runtime_unavailable` | the platform is restarting or overloaded; retry |
+| `sandbox_unavailable`, `sandbox_busy`, `runtime_unavailable`, `unavailable` | the platform is restarting or overloaded; retry |
+| `server_error` | 500: something failed on the platform's side; retry, and if it keeps happening the details are in the logs |
 
 ## Part 9: HTTP API
 
@@ -946,23 +1003,29 @@ What your frontend calls. Send `Authorization: Bearer <access_token>` when signe
 | call | body | notes |
 |---|---|---|
 | `POST /auth/signup` | `email, password, first_name?, last_name?` | 201 with tokens; at most 5 an hour per email (429) |
-| `POST /auth/login` | `email, password` | `access_token` (15 min), `refresh_token` (30 days); after 10 wrong passwords in an hour for one email from one address, that address gets 429 for that email (right passwords and other addresses aren't affected) |
+| `POST /auth/login` | `email, password` | `access_token` (15 min), `refresh_token` (30 days); at most 5 tries a minute from one address (429 `rate_limited`). After 10 wrong passwords or two-factor codes in an hour for one email, from any addresses, browsers that haven't signed in to it before get 429 `sign_in_paused`, even with the right password, until that hour is up or the password is reset. Browsers that have signed in to it before keep working, with 10 wrong tries an hour each |
 | `POST /auth/token/refresh` | `refresh_token` | new pair; the old refresh token stops working |
 | `POST /auth/logout` | `refresh_token` | |
 | `POST /auth/logout-all` | | ends every session |
-| `POST /auth/password/forgot` | `email` | emails a reset link; at most 3 an hour per email from one address and 10 an hour per email (429) |
-| `POST /auth/password/reset` | `token, new_password` | also confirms the email address |
-| `POST /auth/password/change` | `current_password, new_password` | new tokens; every other session ends and unused reset links stop working |
-| `POST /auth/email/verify/request` | | |
+| `POST /auth/password/forgot` | `email` | emails a reset link; at most 3 an hour per email from one address and 10 an hour per email (429), while a browser that signed in to the account before gets its own 3 an hour |
+| `POST /auth/password/reset` | `token, new_password` | also confirms the email address, ends a `sign_in_paused` pause on the account, and counts this browser as one that signed in before |
+| `POST /auth/password/change` | `current_password, new_password` | new tokens; every other session ends and unused reset links stop working; at most 10 tries an hour per account (429 `rate_limited`) |
+| `POST /auth/email/verify/request` | | emails a new verification link; at most 3 an hour per account (429 `rate_limited`) |
 | `POST /auth/email/verify/confirm` | `token` | |
 | `GET /auth/oauth/google` | | starts Google sign-in (see below) |
 | `POST /auth/oauth/google/exchange` | `pickup` | tokens, like login |
-| `POST /auth/two-factor/verify` | `challenge, code` | finishes a sign-in that asked for a code (see below) |
-| `POST /auth/account/delete` | `password` (or `confirm: "DELETE"` for Google accounts, within 10 minutes of signing in; refreshing tokens doesn't count) | applies `on_user_delete`; removes the profile picture and uploads |
+| `POST /auth/two-factor/verify` | `challenge, code` | finishes a sign-in that asked for a code (see below); wrong codes count with wrong passwords towards `sign_in_paused` |
+| `POST /auth/account/delete` | `password` (or `confirm: "DELETE"` for Google accounts, within 10 minutes of signing in, otherwise 403 `reauth_required`; refreshing tokens doesn't count) | `{ok: true, finished}`: the person is signed out everywhere and can't sign in again at once; applies `on_user_delete` and removes the profile picture and uploads. `finished` is `false` when part of that is still running; the platform finishes it in the background, so show "Your account is deleted" either way |
 
 Passwords (sign-up, reset and change) need at least 8 characters, an uppercase letter, a lowercase letter, a digit and a symbol, and at most 72 bytes (about 72 letters, fewer with accents or emoji). Show these rules on the form. A password that breaks them gets 422 with reason `weak_password`, a message that says what's missing ("Choose a stronger password: it needs an uppercase letter and a digit"), and `details.missing` listing `too_short`, `too_long`, `uppercase`, `lowercase`, `digit` or `symbol`.
 
+A password that meets the rules but is one of about 29,000 very common passwords is refused too: 422 `weak_password` with an empty `details.missing`, `details.common: true` and the message "Lots of people use that password, so it's easy to guess. Pick a different one." The list ignores capital letters and up to 5 digits or symbols at the start and end, so `Password1!` and `Summer2024!` are refused. Show the message by the password field.
+
+Every successful sign-in (password, Google, email link or two-factor code), sign-up that returns tokens and password reset sets an HttpOnly, `SameSite=Strict` cookie named `__Host-sf_device` on the app's address (`sf_device`, sent only to `/auth/`, when the API is reached over plain http). The platform signs it, it lasts 400 days, and it remembers up to 5 accounts. It doesn't sign anyone in: it only marks the browser as one that signed in to those accounts before, so `sign_in_paused` doesn't apply to it. Browsers that refuse cookies, and pages on another address than the API, count as browsers that haven't signed in before.
+
 Tokens come back as `{access_token, refresh_token, token_type: "Bearer", ...}`. Refresh the access token before it expires; when a refresh fails with 401, the person has to sign in again.
+
+Signing out everywhere, changing or resetting the password, turning two-factor sign-in on or off, and the owner turning it off for them, suspending them or deleting the account end all of the person's sessions at once: their access tokens stop working straight away (401 `unauthorized`), their refresh tokens stop working, and their realtime connections close with code 4001 within seconds. It also removes their push subscriptions, so a device that was signed out stops getting alerts; a page that's still signed in (the one that changed the password gets new tokens) should subscribe again when it loads.
 
 #### Two-factor sign-in
 
@@ -988,13 +1051,17 @@ Links in emails and the end of Google sign-in land on these frontend pages:
 
 | page | gets | then call |
 |---|---|---|
-| `/verify-email?token=` | the link from the verification email | `POST /auth/email/verify/confirm` with `token` |
+| `/verify-email?token=` | the link from the verification email | `POST /auth/email/verify/confirm` with `token`. A link that finishes a sign-up works only in the browser where they signed up; elsewhere it answers 403 `other_browser`: say "Open this link in the browser where you signed up" |
 | `/password-reset?token=` | the link from the reset email | `POST /auth/password/reset` with `token` and the new `password` |
-| `/auth/callback?pickup=` | the end of Google sign-in | `POST /auth/oauth/google/exchange` with `pickup` (valid for a minute, once) |
-| `/auth/callback?error=` | Google sign-in failed: `google_failed`, `missing_email`, `google_email_unverified`, `account_unavailable`, `account_exists_unverified` | show a message |
+| `/auth/callback?pickup=` | the end of Google sign-in | `POST /auth/oauth/google/exchange` with `pickup` (valid for a minute, once, and only in the browser that started it: elsewhere 403 `other_browser`) |
+| `/auth/callback?error=` | Google sign-in failed: `google_failed`, `missing_email`, `google_email_unverified`, `account_unavailable`, `account_exists_unverified`, `google_account_mismatch` | show a message |
 | `/settings/notifications` | the link in digest emails | show the email settings below |
 
 Start Google sign-in by sending the browser to `GET /auth/oauth/google` (a full page load, not `fetch`).
+
+Google sign-in remembers each person's Google account itself, not just its email address. Changing the address at Google keeps their access, and a different Google account with the same email address ends with `google_account_mismatch` ("This email belongs to an account linked to another Google account: sign in with that one, or with your password"). The first Google sign-in with the email of an account that has a password links Google to it, but only if that account's email was confirmed; otherwise it ends with `account_exists_unverified`.
+
+Google sign-ins and sign-up links from emails are tied to the browser that started them, so nobody can sign someone else's browser in to their own account. Starting them sets an HttpOnly cookie, `__Host-sf_signin` (`sf_signin`, sent only to `/auth/`, over plain http), that lasts as long as a verification link, and finishing them needs it. Your frontend does nothing extra as long as the pages and the API share one address (they do on Superfect), so `fetch` sends the cookie. `google_failed` also covers a Google sign-in that came back to a different browser, or one that blocks cookies.
 
 ### Your resources
 
@@ -1032,7 +1099,7 @@ With `shared_views: true`, other people's records are read here, showing only th
 | `POST /api/v1/users/<id>/action/delete-profile-picture` | |
 | `GET /api/v1/settings` | your settings (one record) |
 | `PATCH /api/v1/settings/<id>` | change `language` (`en fr es de it pt ru zh ja ko`) or `notifications: {email_frequency: never\|daily\|weekly\|monthly, email_content: [activity, marketing]}` (`If-Match`) |
-| `GET /api/v1/notifications` | your notifications |
+| `GET /api/v1/notifications` | your notifications, oldest first, dismissed ones included; `?where={"dismissed":false}&sort=-_created` lists the ones still showing, newest first |
 | `POST /api/v1/notifications/<id>/action/dismiss` | |
 | `POST /api/v1/notifications/action/dismiss-all` | |
 | `GET /api/v1/push_subscriptions/config` | `{public_key}`, the VAPID key for `pushManager.subscribe` |
@@ -1073,10 +1140,11 @@ ws.send(JSON.stringify({op: "publish", channel: `chat:${gardenId}`, data: {text:
 |---|---|
 | `message` | `{channel, from, data}`; `from` is `null` when your functions sent it |
 | `member_joined`, `member_left` | `{channel, user}`, on channels with presence; once per person, however many tabs they have |
+| `left` | `{channel, ref?}` after your `leave`, or `{channel, reason: "removed"}` when you can't be in the channel anymore (see "Functions › channel"); stop showing it |
 | `release` | `{release}`: a new version of the app is live; reload when convenient (see "HTTP API › Releases") |
 | `error` | `{code, ref?, message?, details?, room?}`; `code` is a reason from "Errors › Reasons the platform returns" or one of `unknown_channel`, `forbidden`, `not_joined`, `read_only`, `too_many_channels`, `too_large`, `rejected`, `rate_limited`, `bad_message`, `unknown_op`, or a room error below |
 
-`ref` is anything you choose (text or a number, up to 64 characters); it comes back on the reply so you can match them up. Messages for a channel can arrive just before its `joined` reply. Each person's own `user:<their id>` channel is built in and gets `realtime.push_to_user` events and notifications. Limits: 10 channels and one room per connection; 120 messages a second per connection in all, and each channel's `rate` (20 by default) and `max_bytes` (4 KB by default); a room's `input_rate`. The socket closes with code 4001 when the session ends; reconnect and join again.
+`ref` is anything you choose (text or a number, up to 64 characters); it comes back on the reply so you can match them up. Messages for a channel can arrive just before its `joined` reply. Each person's own `user:<their id>` channel is built in: join it to get `realtime.push_to_user` events as `message`s whose `data` is `{event, data}` (`push_to_user(id, "plant_thirsty", {...})` arrives as `data: {event: "plant_thirsty", data: {...}}`), and each new notification as the event `notification` with `data: {id, title, message, link}`. Limits: 10 channels and one room per connection; 120 messages a second per connection in all, and each channel's `rate` (20 by default) and `max_bytes` (4 KB by default); a room's `input_rate`. The socket closes with code 4001 when the session ends, within seconds of signing out everywhere or a password change; refresh the tokens before you reconnect and join again (a failed refresh means they have to sign in again).
 
 #### Rooms
 
@@ -1169,11 +1237,13 @@ POST /_dev/jobs/<name>
 Superfect checks every deploy automatically:
 
 - **The project files:** each problem is reported with the file and field to fix.
-- **Security:** it creates test users and records, then tries to read and change them as strangers and signed-out visitors, sends bad input to every route and room, tries to join rooms it shouldn't, and checks rate limits. Anything that shows private data or crashes holds the deploy back.
+- **Security:** it creates test users and records, then tries to read and change them as strangers and signed-out visitors, sends bad input to every route and room, tries to join rooms it shouldn't, and checks rate limits. Anything that shows private data or crashes holds the deploy back. The check runs without your app's secrets, so a route that answers with `errors.Unavailable` doesn't hold the deploy back: it's listed for the owner to look at.
 - **Privacy:** a plain-language summary of who can see what goes to the app's owner.
 - **Updates to a live app:** see "Project files › Updating a live app".
 
 Each finding says what to change.
+
+Publishing runs the security and update checks on a preview: a private copy of the new version, never the live app. When the app is already live, the preview gets a copy of the live data in which everything that isn't public is replaced with made-up values that still fit your schema: text keeps its length and kind of characters, emails become `u…@example.com`, numbers keep their size and stay within `min` and `max`, and dates move a few days back. Fields whose names look personal (emails, phone numbers, names, addresses, birth dates and the like) are replaced even when they're public. Ids, owners, links between records, `allowed` choices, files and true/false values stay the same. A record that can't get made-up values that fit its rules is left out. Passwords, sign-in tokens and two-factor secrets are never copied. If the copy can't be made safely, the checks run on an empty database instead. The preview has no internet, no app secrets and sends no mail, and it's deleted when the checks end. So don't write startup code or migrations that depend on particular real values in the data.
 
 ## Part 11: Worked example: a plant-watering app
 

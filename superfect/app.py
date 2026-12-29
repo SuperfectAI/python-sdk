@@ -12,6 +12,7 @@ METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 AUTH_MODES = (True, False, "optional")
 PRIVILEGES = ("user", "system")
 HOOK_EVENTS = ("before_insert", "before_update", "before_delete", "after_insert", "after_update", "after_delete")
+USER_EVENTS = ("sessions_ended",)
 PARAM = re.compile(r"<([A-Za-z_][A-Za-z0-9_]*)>")
 RATE_KEYS = ("ip", "user")
 CHANNEL_NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
@@ -192,8 +193,13 @@ def webhook(path: str, *, verify: str, secret: str, privilege: str = "user", rat
 
 def hook(resource: str, event: str, *, privilege: str = "user") -> Callable:
     def decorator(func: Callable) -> Callable:
-        if event not in HOOK_EVENTS:
-            raise SetupError(f"{_where(func)}: event must be one of {', '.join(HOOK_EVENTS)}")
+        if event in USER_EVENTS:
+            if resource != "users":
+                raise SetupError(f"{_where(func)}: {event} hooks are on users, like @hook('users', '{event}', privilege='system')")
+            if privilege != "system":
+                raise SetupError(f"{_where(func)}: a users hook runs with no one signed in, so it needs privilege='system'")
+        elif event not in HOOK_EVENTS:
+            raise SetupError(f"{_where(func)}: event must be one of {', '.join(HOOK_EVENTS + USER_EVENTS)}")
         if not isinstance(resource, str) or not resource:
             raise SetupError(f"{_where(func)}: name the resource, like 'posts'")
         _accepts(func, ["changes", "original"] if event.endswith("_update") else ["doc"])
