@@ -38,7 +38,9 @@ def base_url() -> str:
 
 def call(method: str, **params: Any) -> Any:
     current = ctx()
-    timeout = max(0.5, current.remaining())
+    timeout = current.remaining()
+    if not timeout:
+        raise Unavailable("The function timed out", reason="function_timeout")
     try:
         response = _post(f"{base_url()}/rpc/{method}", wire.dumps(params), timeout, {
             "Content-Type": "application/json",

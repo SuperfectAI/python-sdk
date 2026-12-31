@@ -1,3 +1,4 @@
+import copy
 import os
 import re
 import hmac
@@ -220,7 +221,7 @@ class Instance:
         self.outgoing: dict = {}
         self.tick_count = 0
         self.dt = 1.0 / self.spec["tick_rate"]
-        self.snapshot_every = max(1, round(self.spec["tick_rate"] / self.spec["snapshot_rate"]))
+        self.snapshot_progress = 0
         self.started = time.monotonic()
         self.empty_since: Optional[float] = self.started
         self.ending: Optional[tuple] = None
@@ -258,7 +259,7 @@ class Instance:
     def event(self, player_id: Optional[str], name: str, data: Any) -> None:
         if not isinstance(name, str) or not name:
             raise SetupError("event names are non-empty strings, like 'hit'")
-        payload = {"op": "room_event", "room": self.label, "name": name, "data": data}
+        payload = {"op": "room_event", "room": self.label, "name": name, "data": copy.deepcopy(data)}
         for link, conns in self._links().items():
             chosen = [conn for conn in conns if player_id is None or self.seats[conn].player.id == player_id]
             if chosen:
@@ -278,6 +279,7 @@ class Instance:
             self.ending = (result, reason)
 
     def kick(self, player_id: str, reason: str) -> None:
+        self.flush()
         for conn in [conn for conn, seat in self.seats.items() if seat.player.id == player_id]:
             seat = self.seats[conn]
             seat.link.send({"t": "left", "room": self.label, "conn": conn, "reason": reason})
@@ -293,7 +295,10 @@ class Instance:
         self.join_info.pop(seat.player.id, None)
         if player is None:
             return
-        self._call(seat, "on_leave", player, reason)
+        try:
+            self._call(seat, "on_leave", player, reason)
+        except AppError as e:
+            logger.warning("room_on_leave_failed room=%s reason=%s error=%s message=%s", self.label, reason, e.reason, e.message)
         self._broadcast({"op": "player_left", "room": self.label, "player": self._public(player), "reason": reason})
         if not self.players:
             self.empty_since = time.monotonic()
@@ -314,7 +319,13 @@ class Instance:
                 if self.spec["custom_authorize"] and not self._call(seat, "authorize", player):
                     self._refuse(link, conn, "forbidden", "You can't join this room")
                     return
+                if self.ending is not None:
+                    self._refuse(link, conn, "room_ended", "This room has ended")
+                    return
                 info = self._call(seat, "on_join", player)
+                if self.ending is not None:
+                    self._refuse(link, conn, "room_ended", "This room has ended")
+                    return
             except AppError as e:
                 self._refuse(link, conn, e.reason or "rejected", e.message)
                 return
@@ -324,6 +335,7 @@ class Instance:
             self._broadcast({"op": "player_joined", "room": self.label, "player": self._public(player)})
         else:
             for old in [old for old, taken in self.seats.items() if taken.player.id == player_id]:
+                self.flush()
                 taken = self.seats.pop(old)
                 taken.link.send({"t": "left", "room": self.label, "conn": old, "reason": "replaced"})
         self.seats[conn] = seat
@@ -339,11 +351,12 @@ class Instance:
             self._call(seat, "on_input", seat.player, data)
         except AppError as e:
             self._out(seat.link, [conn], {"op": "error", "code": e.reason or "rejected", "message": e.message, "room": self.label})
+            return
         if isinstance(seq, int) and not isinstance(seq, bool):
             seat.last_seq = seq
 
     def _snapshot(self, seat: Seat) -> Any:
-        data = self._call(None, "snapshot", seat.player)
+        data = copy.deepcopy(self._call(None, "snapshot", seat.player))
         size = len(pack({"d": data}))
         if size > MAX_SNAPSHOT_BYTES:
             if not self.oversize_warned:
@@ -354,7 +367,11 @@ class Instance:
 
     def _snapshots(self) -> None:
         for conn, seat in [*self.seats.items()]:
+            if self.ending is not None:
+                break
             data = self._snapshot(seat)
+            if self.ending is not None:
+                break
             self._out(seat.link, [conn], {"op": "snapshot", "room": self.label, "tick": self.tick_count,
                                           "ack": seat.last_seq, "data": data}, volatile=True)
 
@@ -389,7 +406,9 @@ class Instance:
             return
         self._call(None, "tick", self.dt)
         self.tick_count += 1
-        if self.ending is None and self.tick_count % self.snapshot_every == 0:
+        self.snapshot_progress += self.spec["snapshot_rate"]
+        if self.ending is None and self.snapshot_progress >= self.spec["tick_rate"]:
+            self.snapshot_progress -= self.spec["tick_rate"]
             self._snapshots()
         now = time.monotonic()
         if self.ending is None and self.empty_since is not None and now - self.empty_since >= self.spec["empty_timeout"]:

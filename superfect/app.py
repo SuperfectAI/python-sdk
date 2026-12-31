@@ -9,7 +9,6 @@ from superfect.errors import SetupError
 
 SDK_VERSION = 1
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
-AUTH_MODES = (True, False, "optional")
 PRIVILEGES = ("user", "system")
 HOOK_EVENTS = ("before_insert", "before_update", "before_delete", "after_insert", "after_update", "after_delete")
 USER_EVENTS = ("sessions_ended",)
@@ -30,6 +29,11 @@ WEBHOOK_VERIFY = {
 WEBHOOK_PATH = re.compile(r"^/hooks(/[A-Za-z0-9_.~-]+)+$")
 SECRET_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 HEADER_NAME = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+PAGE_PATTERN = re.compile(r"^(/|(/([A-Za-z0-9_.~-]+|<[A-Za-z_][A-Za-z0-9_]*>))+)$")
+RESERVED_PAGES = ("/api", "/auth", "/hooks", "/realtime", "/.well-known", "/api-docs", "/_dev", "/_sf", "/rpc", "/health")
+MAX_PAGES = 50
+MAX_PATTERN = 200
+MAX_PATTERNS_TOTAL = 2000
 
 Rate = Union[str, Sequence]
 
@@ -62,13 +66,17 @@ class Registry:
         found = self.functions.get(name)
         return found if found is not None and found.kind == kind else None
 
+    def of_kind(self, kind: str) -> list:
+        return [entry for entry in self.functions.values() if entry.kind == kind]
+
     def manifest(self) -> dict:
         groups: dict = {"routes": [], "hooks": [], "jobs": [], "tasks": [], "channels": [], "webhooks": []}
-        plural = {"route": "routes", "hook": "hooks", "job": "jobs", "task": "tasks", "channel": "channels", "webhook": "webhooks"}
+        plural = {"route": "routes", "hook": "hooks", "job": "jobs", "task": "tasks", "channel": "channels", "webhook": "webhooks",
+                  "page_info": "pages", "sitemap": "sitemap"}
         for name in sorted(self.functions):
             entry = self.functions[name]
             if entry.kind != "channel":
-                groups[plural[entry.kind]].append(entry.manifest())
+                groups.setdefault(plural[entry.kind], []).append(entry.manifest())
         groups["channels"] = [self.channels[name].manifest() for name in sorted(self.channels)]
         groups["rooms"] = [self.rooms[name].manifest() for name in sorted(self.rooms)]
         return {"sdk": SDK_VERSION, **groups}
@@ -142,7 +150,7 @@ def route(path: str, methods: Union[str, Sequence[str]] = "GET", *, response: di
         verbs = [methods.upper()] if isinstance(methods, str) else [method.upper() for method in methods]
         if not verbs or any(verb not in METHODS for verb in verbs):
             raise SetupError(f"{_where(func)}: methods must be some of {', '.join(METHODS)}")
-        if auth not in AUTH_MODES:
+        if not (auth is True or auth is False or auth == "optional"):
             raise SetupError(f"{_where(func)}: auth must be True, False or 'optional'")
         if response is None:
             raise SetupError(f"{_where(func)}: response schema is required")
@@ -174,7 +182,7 @@ def webhook(path: str, *, verify: str, secret: str, privilege: str = "user", rat
         defaults = WEBHOOK_VERIFY[verify]
         chosen = {"signature_header": signature_header or defaults["signature_header"],
                   "timestamp_header": timestamp_header if timestamp_header is not None else defaults["timestamp_header"],
-                  "id_field": id_field if id_field is not None else defaults["id_field"],
+                  "id_field": id_field if id_field is not None or id_header else defaults["id_field"],
                   "id_header": id_header if id_header is not None else defaults["id_header"]}
         chosen = {key: (None if value == "" else value) for key, value in chosen.items()}
         for key in ("signature_header", "timestamp_header", "id_header"):
@@ -219,6 +227,49 @@ def task(func: Optional[Callable] = None, *, privilege: str = "user") -> Callabl
     def decorator(inner: Callable) -> Callable:
         _accepts(inner, ["input"])
         return registry.add("task", inner, {"privilege": _privilege(inner, privilege)})
+    return decorator(func) if func is not None else decorator
+
+
+def page_pattern(pattern: Any) -> bool:
+    return (isinstance(pattern, str) and len(pattern) <= MAX_PATTERN and bool(PAGE_PATTERN.match(pattern))
+            and not any(part in (".", "..") for part in pattern.split("/")))
+
+
+def reserved_page(pattern: str) -> bool:
+    lowered = pattern.lower()
+    return any(lowered == prefix or lowered.startswith(prefix + "/") or (prefix == "/api-docs" and lowered.startswith(prefix))
+               for prefix in RESERVED_PAGES)
+
+
+def page_info(pattern: str, *, privilege: str = "user") -> Callable:
+    def decorator(func: Callable) -> Callable:
+        where = _where(func)
+        if not page_pattern(pattern):
+            raise SetupError(f"{where}: pattern must be a page address like /plants/<plant_id> or /, up to {MAX_PATTERN} characters")
+        if reserved_page(pattern):
+            raise SetupError(f"{where}: {pattern} is under a path the API or the platform uses ({', '.join(RESERVED_PAGES)})")
+        names = PARAM.findall(pattern)
+        if len(set(names)) != len(names):
+            raise SetupError(f"{where}: the <parts> of {pattern} must have different names")
+        pages = registry.of_kind("page_info")
+        if len(pages) >= MAX_PAGES:
+            raise SetupError(f"{where}: an app can have at most {MAX_PAGES} @page_info patterns")
+        if sum(len(entry.spec["pattern"]) for entry in pages) + len(pattern) > MAX_PATTERNS_TOTAL:
+            raise SetupError(f"{where}: the @page_info patterns can be at most {MAX_PATTERNS_TOTAL} characters in all")
+        shape = PARAM.sub("<>", pattern)
+        for entry in pages:
+            if PARAM.sub("<>", entry.spec["pattern"]) == shape:
+                raise SetupError(f"{where}: {pattern} matches the same pages as {entry.name}")
+        _accepts(func, names)
+        return registry.add("page_info", func, {"pattern": pattern, "privilege": _privilege(func, privilege)})
+    return decorator
+
+
+def sitemap(func: Optional[Callable] = None, *, privilege: str = "user") -> Callable:
+    def decorator(inner: Callable) -> Callable:
+        for entry in registry.of_kind("sitemap"):
+            raise SetupError(f"{_where(inner)}: an app has one @sitemap, and {entry.name} is already it")
+        return registry.add("sitemap", inner, {"privilege": _privilege(inner, privilege)})
     return decorator(func) if func is not None else decorator
 
 

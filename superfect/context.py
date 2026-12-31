@@ -8,6 +8,8 @@ from bson import ObjectId
 
 from superfect.errors import SetupError
 
+BASE_URL_KINDS = ("page_info", "sitemap")
+
 
 @dataclass(frozen=True)
 class Context:
@@ -22,6 +24,7 @@ class Context:
     event_id: Optional[str] = None
     depth: int = 1
     signed_in_at: Optional[datetime.datetime] = None
+    base_url: Optional[str] = None
 
     @property
     def signed_in(self) -> bool:
@@ -44,6 +47,7 @@ class Context:
         viewer = data.get("viewer")
         stamp = data.get("signed_in_at")
         valid = isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and viewer
+        base_url = data.get("base_url") if data["kind"] in BASE_URL_KINDS else None
         return cls(
             kind=data["kind"], name=data["name"],
             viewer=viewer if isinstance(viewer, ObjectId) else (ObjectId(viewer) if viewer else None),
@@ -51,6 +55,7 @@ class Context:
             now=data["now"], deadline=float(data["deadline"]), token=data["token"],
             event_id=data.get("event_id"), depth=int(data.get("depth", 1)),
             signed_in_at=datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc) if valid else None,
+            base_url=base_url if isinstance(base_url, str) and base_url else None,
         )
 
 

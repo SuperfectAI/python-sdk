@@ -12,7 +12,7 @@ from typing import Any, Optional
 from flask import Flask, Response, request
 
 from superfect import wire
-from superfect.app import Registry, manifest_hash, registry
+from superfect.app import PARAM, Registry, manifest_hash, registry
 from superfect.context import Context, activate, reset
 from superfect.errors import AppError, SetupError
 
@@ -94,16 +94,29 @@ def _webhook(entry, payload: dict) -> dict:
     return {"status": 200, "body": result}
 
 
+def _page_info(entry, payload: dict) -> Any:
+    params = payload.get("params") or {}
+    return entry.func(**{name: params.get(name) for name in PARAM.findall(entry.spec["pattern"])})
+
+
 def run(target: Registry, kind: str, name: str, payload: Any) -> Any:
     entry = target.lookup(kind, name)
     if entry is None:
         raise AppError(f"No {kind} called {name}", status=500, reason="unknown_function")
     if kind == "route":
         return _route(entry, payload or {})
+    if kind == "page_info":
+        return _page_info(entry, payload or {})
+    if kind == "sitemap":
+        return entry.func()
     if kind == "webhook":
         return _webhook(entry, payload or {})
     if kind == "hook":
         result = _hook(entry, payload or {})
+        if entry.spec["event"] == "sessions_ended":
+            from superfect.app import Response as Reply
+            if isinstance(result, Reply) and result.status >= 400:
+                raise AppError("The session end hook returned an error", status=result.status, reason="hook_rejected")
         return result if entry.spec["event"].startswith("before_") else None
     if kind == "task":
         return entry.func(input=payload)
@@ -164,8 +177,14 @@ def create_app(target: Registry = registry, functions_dir: Optional[str] = None,
             return _reply(_failure(500, f"Bad invocation: {e}", "bad_invocation"))
         token = activate(context)
         try:
+            if not context.remaining():
+                return _reply(_failure(504, "The function timed out", "function_timeout"))
             result = run(target, context.kind, context.name, data.get("input"))
+            if not context.remaining():
+                return _reply(_failure(504, "The function timed out", "function_timeout"))
         except AppError as e:
+            if not context.remaining():
+                return _reply(_failure(504, "The function timed out", "function_timeout"))
             return _reply({"ok": False, "error": e.to_wire()})
         except Exception as e:
             trace = app_traceback(e)

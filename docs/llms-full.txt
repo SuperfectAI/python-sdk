@@ -42,7 +42,7 @@ web/                    the frontend: a static site with a package.json (optiona
 
 - Features are off until you turn them on in superfect.yaml. Turn on only what the app uses: sign-in, notifications, realtime and so on.
 - Everything is private until you open it up: a resource's records and fields are visible only to their owner unless `access` says otherwise.
-- Every record has an owner (`user_id`), set by the platform to the signed-in person who created it.
+- Every record has an owner (`user_id`), set by the platform to the signed-in person who created it. In a resource's `schema` you may only say who can see it, like `user_id: {read: owner}` (`read` works as for any field); anything else about `user_id` is refused, and migrations can't touch it. Left out, everyone who can see a record sees its owner. When the owner is hidden from someone, `views?owner=` won't list records by owner for them. Indexes, audiences and filters can still use it, and nobody can change it with `PATCH` or `PUT`.
 - Data access in functions runs as the person making the request (the viewer). They see and change exactly what the public API would let them. Use `privilege="system"` only when a function truly must read or write beyond that; it is logged.
 - Never store passwords, tokens or card numbers in resources. Sign-in is built in.
 - Fields other people can read must have `maxlength` (strings, lists).
@@ -99,6 +99,9 @@ How to go from an idea to a working Superfect app, which piece to use for what, 
 | receive events from an outside service (payments, GitHub, a partner) | `@webhook`, with its signing secret under `secrets` |
 | a setting that differs per environment | `config` in superfect.yaml and `config.get` |
 | rename, remove or tighten a field on a live app | a migration in `migrations/` |
+| how the app looks in search results and shared links | default tags in `web/index.html` (see "Building an app › Search and link previews") |
+| a page's own title, description and picture in search results and shared links | `@page_info` |
+| a list of pages for search engines | `@sitemap` |
 
 ### The frontend
 
@@ -134,6 +137,34 @@ Rooms suit real-time games with up to 64 players per match: arena and io-style g
 
 What isn't available: ticks faster than 30 a second, more than 64 players in a room, UDP, and peer-to-peer connections. Everything travels over the websocket in order, so twitch shooters that need hit registration within a few milliseconds over unreliable networks aren't a good fit.
 
+### Search and link previews
+
+Link previews (in WhatsApp, iMessage, Slack, Discord, X, Facebook, LinkedIn) and many search engines read a page's HTML without running its JavaScript. A single-page app sends the same `web/index.html` for every address, so the tags in that file are what they see, unless page info fills them in for each page.
+
+1. **Put real default tags in `web/index.html`.** Every page shows them in search results and link previews while the app is asleep, when the app has only web pages, and on pages without page info. Write them for the app as a whole:
+
+   ```html
+   <title>Plant Pal: never forget to water</title>
+   <meta name="description" content="Track your plants and get a reminder when one is thirsty.">
+   <link rel="icon" href="/favicon.svg">
+   <meta property="og:type" content="website">
+   <meta property="og:site_name" content="Plant Pal">
+   <meta property="og:title" content="Plant Pal">
+   <meta property="og:description" content="Track your plants and get a reminder when one is thirsty.">
+   <meta property="og:image" content="%SUPERFECT_API_URL%/share.png">
+   <meta property="og:image:alt" content="A watering can next to three potted plants">
+   <meta name="twitter:card" content="summary_large_image">
+   ```
+
+   `og:image` needs a full address: Vite fills in `%SUPERFECT_API_URL%` in `index.html` when `envPrefix` includes `"SUPERFECT_"` (see "Project files › web/"). Put the picture (1200 × 630 pixels, a JPEG or PNG under 300 KB) and the icon in `web/public/`. Don't write `<link rel="canonical">` or `og:url` in `index.html`: the same file answers every address, and the platform adds the right ones on pages with page info.
+2. **Describe pages that show records with `@page_info`** (see "Functions › @page_info"). A plant's page then gets the plant's name, photo and a line about it, so a shared link shows that plant. Page info runs only while the app is awake; asking for a page never wakes the app.
+3. **List the pages worth finding with `@sitemap`** (see "Functions › @sitemap"). The platform serves the list at `/sitemap.xml` and names it in `/robots.txt`.
+4. **Keep private pages out of search.** Leave pages that need sign-in (settings, a person's own lists) out of the sitemap, and give them `noindex` in page info or `Disallow:` lines in `web/public/robots.txt`. Never put anything private in tags, page info or the sitemap: anyone can read them.
+5. **Link pages with real links** (`<a href="/plants/42">`), so search engines can follow them.
+6. **Write honest copy.** Titles and descriptions say what's really on the page. No hidden text, lists of keywords, or made-up ratings or reviews in `data`. Search engines and people get the same page.
+
+Once the app has its own domain, page info, canonical addresses and the sitemap use it. Dev copies and previews are never indexed: every answer from a preview address carries `X-Robots-Tag: noindex, nofollow`, and its `/robots.txt` disallows everything. Only the live app can show up in search.
+
 ### Checklist before you finish
 
 - Every feature the app uses is turned on, and none it doesn't use.
@@ -147,6 +178,7 @@ What isn't available: ticks faster than 30 a second, more than 64 players in a r
 - Every outside host is under `egress` and every key under `secrets`; nothing secret is in code, config or logs.
 - `on_user_delete` is right for each resource, with `also:` for fields that point at other people.
 - For a live app: renames, removals and tighter rules come with migrations, and old routes stay until older versions are gone.
+- `web/index.html` has a real `<title>`, description, `og:title` and `og:image`, and pages that show records people share have `@page_info`.
 - You tried the app with two test users and as a signed-out visitor.
 
 ### Common mistakes
@@ -231,7 +263,9 @@ The app's owner sets the values in the Superfect dashboard, separately for the l
 
 #### audiences
 
-An audience answers "which owners let this viewer in?". Each rule reads records of a resource (`from`), keeps those matching `where` (one value must be `$viewer`, the person looking; other values are plain constants), and takes the owner ids from `owners`. With several rules use `any: [rule, rule]`. Built-in audiences: `public` (everyone, even signed out), `signed_in`, `owner`, `none` (nobody; only the server).
+An audience answers "which owners let this viewer in?". Each rule reads records of one of the app's own resources (`from`; built-in records such as `users` or `settings` can't be used), keeps those matching `where` (one value must be `$viewer`, the person looking; other values are plain constants), and takes the owner ids from `owners`. With several rules use `any: [rule, rule]`. Built-in audiences: `public` (everyone, even signed out), `signed_in`, `owner`, `none` (nobody; only the server).
+
+`./superfect check` warns when people can put themselves in someone's audience: for example when anyone may create a `follows` record and write any person's id in `followed_user_id`. The owner's privacy summary then says that anyone signed in can add themselves to that group. If joining should need that person's say-so, make that field `write: system` and set it from a function, or turn the rule around.
 
 ### resources/<name>.yaml
 
@@ -285,16 +319,16 @@ A field is shown to someone only if they can find the record *and* read the fiel
 - `read`: an audience name, or `{choices: [...], default: ...}` to let the owner choose per record. Only top-level fields have read rules.
 - `write: system`: the API refuses changes from people; only system functions can set it.
 - `type: media`: a file upload. The field stores a storage key; readers get a short-lived URL. Upload with `POST /api/v1/<name>/action/media-upload-url`, then save the returned `key` in the field. A stored key that isn't an upload for this resource and the record's owner reads as `""`.
-- With `document` choices the owner sets `visibility` on each record; with field choices they set `field_visibility: {field: choice}`.
+- With `document` choices the owner sets `visibility` on each record; with field choices they set `field_visibility: {field: choice}`. Records without a choice use the `default`. If you later take a choice out of the list, records that had picked it become visible only to their owner.
 
 #### on_user_delete
 
 What happens to a person's records when they delete their account.
 
 - `cascade` (default): delete them, and their uploads.
-- `anonymize`: keep them with `user_id` cleared; uploads stay.
+- `anonymize` keeps the records with `user_id` cleared. Uploads stay, and their storage keys still contain the former owner’s id.
 - `keep`: keep them as they are.
-- `also: [field]` applies the same action to records whose objectid field points at the deleted person, such as `followed_user_id`. For `anonymize` those fields need `nullable: true`.
+- `also: [field]` applies the same action to records whose objectid field points at the deleted person, such as `followed_user_id`. For `anonymize` those fields need `nullable: true`. With `cascade`, files uploaded to those records are deleted too, unless a record that stays still uses them.
 
 #### limits
 
@@ -313,7 +347,9 @@ limits:
 
 ### emails/
 
-Templates override built-in ones with the same name (`welcome.html`, `verify_email.html`, `password_reset.html`, `account_exists.html`, `notification.html`, `digest.html`) or add new ones for `superfect.mail.send`. Extend the layout:
+Superfect sends account emails using its own layout and buttons. Leave `verify_email.html`, `password_reset.html`, `account_exists.html`, `google_connected.html` and `google_removed.html` out of your project. Use your app's name and `email_theme` in superfect.yaml to set the colour, logo and footer.
+
+You can replace `welcome.html`, `notification.html` and `digest.html`, or add your own templates for `superfect.mail.send`. To use the built-in layout, extend it like this.
 
 ```html
 {% extends "_layout.html" %}
@@ -325,7 +361,7 @@ Always available: `app_name`, `app_url`, `support_email`, `year`, `theme`, `firs
 
 ### migrations/
 
-Every deploy is a new release (`r1`, `r2`, ...). Your app keeps running for people who still have an older version open, so data and routes change in two steps. When a field changes in a way that existing records or older versions can't handle, add a migration file. Files are named `NNNN_what_it_does.yaml` and run once each, in order:
+Every deploy is a new release (`r1`, `r2`, ...). By default, people on older versions must reload. If the owner keeps those versions running, plan data and route changes in two steps. When a field changes in a way that existing records or older versions can't handle, add a migration file. Files are named `NNNN_what_it_does.yaml` and run once each, in order:
 
 ```yaml
 description: Rename bio to about and give everyone a level
@@ -342,44 +378,50 @@ steps:
 | `rename: {resource, from, to}` | copies `from` into `to` right after deploy, then removes `from` once no one uses an older version | both |
 | `drop: {resource, field}` | removes `field` once no one uses an older version | later |
 
-You don't have to wait for a step to finish. From the moment the release is live, records the step hasn't reached yet read, filter and sort as if it had: `to` shows `from`'s value, and an `add_default` field shows its value. While an older version is still in use, changes it makes to `from` reach `to` too, and with `rename` changes to `to` are written back to `from` until `from` is removed, so both versions see every edit. Rolling back keeps every change as well: when a newer release that was rolled back goes live again, its steps run again for the records changed in between, and `backfill` calls your task again for them. So a `backfill` task must work the field out from the record itself, and may run more than once for the same record.
+You don't have to wait for a step to finish. From the moment the release is live, records the step hasn't reached yet read, filter and sort as if it had: `to` shows `from`'s value, and an `add_default` field shows its value. When a retained version writes `from` through a function or a JSON request for that version, the live rules check `to` too. For a copy, an explicit `to` in that same write wins. If the old version sends only `from`, its value replaces any earlier value of `to`. Older form submissions that need a field change must reload. For a `rename`, changes to `to` are written back to `from` until `from` is removed, so both versions see every edit. After a rollback, changing `from` in the old release also updates `to`, even if the newer release had set it independently. If you need to keep those values separate, avoid changing the source until you return to the newer release. When the newer release goes live again, its steps run again for records changed in between, and `backfill` calls your task again for them. So a `backfill` task must work the field out from the record itself, and may run more than once for the same record.
 
 Rules the platform checks:
 
 - `rename` and `drop` need the old field already gone from `resources/<name>.yaml`; `copy`, `rename` and `add_default` need the new field there.
+- Steps only change the resource's own fields: the owner (`user_id`), `visibility`, `field_visibility` and names starting with `_` belong to the platform and are refused.
 - An `add_default` value must fit the field's rules.
-- Never edit or delete a migration file once it has been deployed. Add a new one.
+- Two files can't share a name (`0002_tags.yaml` and `0002_tags.yml`).
+- Never edit or delete a migration file once it has been deployed. Add a new one. An update that changes or deletes one is held back, and a step changed after it ran stops with a message instead of running again.
+- Moving a value with `copy` or `rename` into a field more people can see, or from a `write: system` field into one people can change themselves, goes to the app's owner for approval.
 
 ### Updating a live app
 
 Before a release goes out, the platform compares it with the one that's live and runs the new rules against the real data, without changing anything. The update is held back, with a message saying what to change, when:
 
-- existing records don't fit a new rule (a shorter `maxlength`, a new `allowed` list, a new unique index): fix them with a `backfill` migration, or loosen the rule;
+- existing records don't fit a new rule (a shorter `maxlength`, a new `allowed` list, a new or changed unique index, `unique: true` on a field, a `rename` or `copy` into a field with tighter rules): repair the values under the current rules before tightening them. A `backfill` fills missing values and does not replace existing invalid ones;
 - a new required field has no `default` and no `add_default` or `backfill` migration;
 - something older versions rely on goes away while people still use them: a removed route or resource, a route that now needs a new input, returns less, or needs sign-in. Keep the old shape until older versions are gone, or add a new route alongside it.
 
-Changes that show data to more people (a wider `read`, a route that no longer needs sign-in, `privilege="system"`) always go to the app's owner for approval.
+Changes that show data to more people or let them change more (a wider `read` or `document`, showing who owns records to more people, a route that no longer needs sign-in, `privilege="system"`, new `methods` that let people create or change records, a `write: system` field people can now change) always go to the app's owner for approval, and so does turning off `two_factor`. So do saved records that break the new rules when no change in the update explains it, with how many there are.
 
-Safe without anything extra: new resources, new optional fields or fields with a `default`, new routes, new optional inputs, and answers with more fields.
+New resources, new optional fields or fields with a `default`, ordinary signed-in routes, new optional inputs and answers with more fields are safe without extra steps. Public routes, routes with optional sign-in and system routes need approval.
 
-People who still have an older version open keep getting that version's routes and functions until they reload. Web apps are asked to reload automatically (see "HTTP API › Releases").
+From the second publish on, approval retires older releases by default. People with an older version open may need to reload right away (see "HTTP API › Releases").
 
 ### web/
 
 The frontend lives in `web/` as a static site: HTML, JavaScript and assets, built with any tool (Vite works well). `package.json` needs a `build` script that writes the finished site to `web/dist`. Superfect builds and hosts it at the app's address, on the same domain as the API.
 
-The build gets two environment variables:
+The build gets three environment variables:
 
 - `SUPERFECT_API_URL`: where the API is, like `https://plants.superfect.app`. The realtime websocket is the same address with `https://` swapped for `wss://` (or `http://` for `ws://`) and `/realtime` on the end: `SUPERFECT_API_URL.replace(/^http/, "ws") + "/realtime"`. In dev that's `ws://localhost:8080/realtime`.
 - `SUPERFECT_RELEASE`: this release's name, to send as `X-Release` (see "HTTP API › Releases"). It is empty in dev; send the header only when it is set.
+- `SUPERFECT_STORAGE_ORIGINS`: the addresses the browser loads files from and uploads them to, separated by spaces, like `https://<account>.r2.cloudflarestorage.com https://<bucket>.files.superfect.app`: signed links to private files, upload links and public files. A Content-Security-Policy needs them in `img-src`, `media-src` and `connect-src`, or pictures and uploads are blocked. It can be empty; add each item only if it parses as an `http` or `https` address, and use its origin.
 
 With Vite, expose them with `envPrefix: ["VITE_", "SUPERFECT_"]` in `vite.config.js` and read `import.meta.env.SUPERFECT_API_URL`.
 
 How the site is built and served:
 
 - The build runs `npm ci`, then `npm run build`: include `package-lock.json`. It can download npm packages and nothing else.
-- The API uses `/api/`, `/auth/`, `/hooks/`, `/realtime`, `/.well-known/` and `/api-docs` on the same domain, so don't put frontend pages there. The one exception is `/auth/callback`, which is yours (see "HTTP API › Sign-in").
+- The API uses `/api/`, `/auth/`, `/hooks/`, `/realtime`, `/.well-known/` and `/api-docs` on the same domain, and the platform uses `/_sf/`, so don't put frontend pages there. The one exception is `/auth/callback`, which is yours (see "HTTP API › Sign-in").
 - Any other path that isn't a file in `web/dist` gets `index.html`, so client-side routing works with ordinary paths like `/plants/42`.
+- Search engines and link previews read the tags in `index.html`, which `@page_info` can fill in for each page (see "Building an app › Search and link previews"). `/robots.txt` and `/sitemap.xml` are files from `web/public/` like any other, except in an app with `@sitemap` (see "Functions › @sitemap").
+- On Free, a live app that nobody has used for 15 minutes goes to sleep. Its pages still load straight away, but the API answers 503 `waking` until the backend is up again, which can take about 2 minutes. Show a calm "Starting up" note instead of an error, try again after the `Retry-After` seconds, and keep anything the person typed.
 - `index.html` is never cached; every other file is cached for a long time, so give them content-hashed names (Vite does by default). Files from the previous release stay available while people still have it open.
 - A failed build holds the deploy back and reports the end of the build output.
 - Until the app has a `web/` build, a browser that opens a page at its address gets a short "No pages yet" page with status 404. The API paths answer as usual.
@@ -389,6 +431,8 @@ In dev you run the frontend yourself (`npm run dev`, port 5173), with `SUPERFECT
 ### Checking the project
 
 The platform validates everything before deploy and points at the exact file and field to fix, such as `resources/plants.yaml field 'name': type must be one of ...`.
+
+`./superfect check` also warns when `web/index.html` has no `<title>`, `<meta name="description">`, `og:title` or `og:image` (see "Building an app › Search and link previews"). Warnings never hold a deploy back.
 
 ### Outside services
 
@@ -401,6 +445,7 @@ Put Python modules in `functions/`. A function's name is `<module>.<function>`, 
 ```python
 from superfect import Response, ctx, db, errors, hook, job, route, task, webhook
 from superfect import Room, channel, room
+from superfect import page_info, sitemap
 ```
 
 ### @route
@@ -410,7 +455,7 @@ from superfect import Room, channel, room
        privilege="user", summary="", timeout=None)
 ```
 
-- `path`: like `/api/v1/plants/<plant_id>/water`. `<name>` segments become arguments. Paths under `/auth`, `/_dev`, `/health`, `/realtime`, `/api-docs`, `/static`, `/rpc` and `/.well-known` are reserved.
+- `path`: like `/api/v1/plants/<plant_id>/water`. `<name>` segments become arguments. Paths under `/auth`, `/_dev`, `/_sf`, `/health`, `/realtime`, `/api-docs`, `/static`, `/rpc` and `/.well-known` are reserved.
 - `methods`: `"GET"`, `"POST"`, `"PUT"`, `"PATCH"`, `"DELETE"`, or a list.
 - `auth`: `True` (signed in), `"optional"`, or `False`.
 - `rate`: `"30/minute"` (per IP address; IPv6 addresses in the same /64 network count as one), `("30/minute", "user")`, or a list of those.
@@ -444,7 +489,7 @@ Runs when records of a resource change through the API or through `db`.
 | `after_update` | `changes`, `original` | ignored; background |
 | `after_delete` | `doc` | ignored; background |
 
-`before_*` hooks run inside the request (5 second limit). Raise an error to refuse the change; the caller gets that error. Changes they return are validated against the schema. `after_*` hooks are retried if the platform is busy, so make them safe to run twice (`ctx().event_id` is stable across retries).
+`before_*` hooks run inside the request (5 second limit). Raise an error to refuse the change; the caller gets that error. Changes they return are validated against the schema. `after_*` hooks are retried if the platform is busy, so make them safe to run twice (`ctx().event_id` is stable across retries). An `after_*` hook for a change a person made is skipped if every sign-in of that person ends before it starts (the events listed under `sessions_ended` below).
 
 A `user` hook runs as the person making the write (the viewer), like the API:
 
@@ -459,7 +504,7 @@ def no_self_follow(doc):
         raise errors.Invalid("You can't follow yourself", reason="self_follow")
 ```
 
-`@hook("users", "sessions_ended", privilege="system")` runs in the background whenever every sign-in of one person ends at once: they sign out everywhere, change or reset their password, turn two-factor sign-in on or off, are disabled, or delete their account. Use it to close access your app gave out itself, such as links or sessions on another service. `doc` is `{"user_id": ObjectId, "reason": ...}` with `reason` one of `logout`, `password_changed`, `two_factor_changed`, `suspended` or `account_deleted`. It has no viewer, so it must use `privilege="system"`. Like `after_*` hooks it is retried if the platform is busy, so make it safe to run twice. An error it raises isn't retried: when the other service is down, try again later with `tasks.enqueue(..., delay_seconds=60)`. With `account_deleted`, the person's records are being deleted or anonymized while it runs.
+`@hook("users", "sessions_ended", privilege="system")` runs in the background whenever every sign-in of one person ends at once: they sign out everywhere, remove Google, set their first password with a sign-up link, change or reset their password, turn two-factor sign-in on or off, are disabled, or delete their account. Use it to close access your app gave out itself, such as links or sessions on another service. `doc` is `{"user_id": ObjectId, "reason": ...}` with `reason` one of `logout`, `password_changed`, `two_factor_changed`, `suspended` or `account_deleted`. A suspension also includes `suspended_ms`, the time of the event in milliseconds since the Unix epoch. It has no viewer, so it must use `privilege="system"`. The platform saves each event and tries to deliver it to the same release for up to seven days. If storage fails, it still tries to queue the event. Delivery can fail if both services are down or the release is retired. Make the hook safe to run twice (`ctx().event_id` stays the same). If the hook returns 429 or a server error (500 to 599), the platform keeps the saved event for another attempt. Other app errors end delivery. When another service is down, save the work for a job or try again later with `tasks.enqueue(..., delay_seconds=60)`. With `account_deleted`, the person's records are being deleted or anonymized while it runs.
 
 ```python
 @hook("users", "sessions_ended", privilege="system")
@@ -476,7 +521,7 @@ def morning_reminders():
     ...
 ```
 
-Five-field cron, in UTC. Jobs have no viewer, so a `user` job only sees public data; most jobs need `privilege="system"`. On Free, a live app that is asleep wakes about 5 minutes before a job is due and goes back to sleep about 15 minutes later; that time counts toward its awake hours, and once they're used up the app stays asleep and its jobs don't run until the hours start again next month.
+Five-field cron, in UTC. Jobs have no viewer, so a `user` job only sees public data; most jobs need `privilege="system"`. On Free, a live app that is asleep wakes about 10 minutes before a job is due and goes back to sleep about 15 minutes later; that time counts toward its awake hours, and once they're used up the app stays asleep and its jobs don't run until the hours start again next month.
 
 ### @task
 
@@ -490,7 +535,7 @@ def resize(input):
 tasks.enqueue(resize, {"plant_id": str(plant["_id"])}, delay_seconds=60)
 ```
 
-The task runs as the viewer who enqueued it, with its own privilege. It may run more than once. It runs the code of the release that enqueued it, so a task enqueued by someone on an older version still matches that version's data. If that release is retired before the task runs, or the app is rolled back to a release older than the one that enqueued it, the task doesn't run. A task started by a route counts as one level deeper than the route, and a task it enqueues one level deeper again; past 3 levels `tasks.enqueue` fails with `too_deep`, and `after_*` hooks triggered that deep don't run. For long batch work, have a scheduled `@job` pick up the next batch instead of each task enqueuing the next.
+The task runs as the viewer who enqueued it, with its own privilege, and only while that viewer's sign-in lasts: if every sign-in of theirs ends before it starts (they sign out everywhere, change their password, are disabled, and the other `sessions_ended` events), it is skipped. Work that must happen anyway belongs in the request itself, or in a record a `@job` picks up later: jobs, webhooks and `sessions_ended` hooks have no viewer, so the tasks they enqueue don't depend on anyone's sign-in. It may run more than once. It runs the code of the release that enqueued it, so a task enqueued by someone on an older version still matches that version's data. If that release is retired before the task runs, or the app is rolled back to a release older than the one that enqueued it, the task doesn't run. A task started by a route counts as one level deeper than the route, and a task it enqueues one level deeper again; past 3 levels `tasks.enqueue` fails with `too_deep`, and `after_*` hooks triggered that deep don't run. For long batch work, have a scheduled `@job` pick up the next batch instead of each task enqueuing the next.
 
 ### @webhook
 
@@ -508,13 +553,13 @@ Receives events that an outside service sends to your app, such as a payment pro
 | verify | signature header | checks | event id from |
 |---|---|---|---|
 | `"stripe"` | `Stripe-Signature` | Stripe's `t=...,v1=...` signature, at most 5 minutes old | the event's `id` field |
-| `"github"` | `X-Hub-Signature-256` | `sha256=<hex>` of the body | the `X-GitHub-Delivery` header |
+| `"github"` | `X-Hub-Signature-256` | `sha256=<hex>` of the body | the signed body: the same body is the same event, whatever `X-GitHub-Delivery` says |
 | `"hmac-sha256"` | `X-Signature` | hex HMAC-SHA256 of `"<timestamp>.<body>"` (optionally prefixed `sha256=`), with the timestamp in `X-Timestamp`, at most 5 minutes old | the event's `id` field |
 
-  For another service that signs with HMAC-SHA256, use `"hmac-sha256"` and set `signature_header`, `timestamp_header` (or `""` if the service signs the body alone, without a timestamp), and `id_field` or `id_header` to match what it sends.
+  For another service that signs with HMAC-SHA256, use `"hmac-sha256"` and set `signature_header`, `timestamp_header` (or `""` if the service signs the body alone, without a timestamp), and `id_field` or `id_header` to match what it sends. Headers aren't signed, so with `id_header` the platform tells events apart by what the signature covers instead of the header's value: two deliveries with the same timestamp and body (or the same body, when there's no timestamp) count as one event, and an event sent again with a new timestamp runs again.
 - Your function receives `event`, the parsed JSON body. Add a `headers` argument to also get the request's headers (lower-case names); sign-in, cookie and platform headers are never included.
 - Return nothing (the service gets `200 {"received": true}`), a dict, or `Response(body, status=...)`. Raise an error, or return a status of 300 or more, to have the service retry later.
-- Each event id is handled once: a repeated delivery of an event that was already handled gets `200 {"received": true, "duplicate": true}` without running your code, and one that arrives while the first is still running gets `409` (services retry it). An event that failed can be delivered again. Ids are remembered for 7 days. Without an event id, every delivery runs, so make the function safe to run twice.
+- Each event id is handled once: a repeated delivery of an event that was already handled gets `200 {"received": true, "duplicate": true}` without running your code, and one that arrives while the first is still running gets `409` (services retry it). An event that failed can be delivered again, and so can one whose run stopped partway (a crash or a timeout): a delivery more than 2 minutes later runs it again. Ids are remembered for 7 days; a delivery repeated later runs again. Without an event id, every delivery runs. So make anything a webhook changes safe to do twice, for example by saving the event id with the change and skipping ids you already have.
 - Webhooks have no viewer, like jobs: a `user` webhook only sees public data, so most need `privilege="system"`.
 - `timeout`: seconds, up to 30 (default 10). Reply quickly; hand slow work to a `@task`.
 - Until the secret is set, deliveries get `503` with reason `webhook_not_configured`. A missing or wrong signature gets `401` with reason `bad_signature`.
@@ -528,6 +573,66 @@ def stripe_event(event):
 ```
 
 Give the service the full address, such as `https://<your app>/hooks/stripe`.
+
+### @page_info
+
+Fills in a page's title, description, picture and other tags from your data, for search engines and link previews (see "Building an app › Search and link previews").
+
+```python
+@page_info(pattern, *, privilege="user")
+```
+
+- `pattern`: the address of a frontend page, like `/plants/<plant_id>` or `/`. Each `<name>` matches one part of the address (the text between two `/`) and becomes a string argument. A part written out, like `/plants/new`, wins over a `<name>` in the same place. A `/` at the end of the address is ignored. At most 50 patterns, each up to 200 characters and 2,000 characters in all, never under the API paths, `/_dev` or `/_sf`.
+- The function gets those arguments and nothing else: no query string, headers, cookies or viewer. It runs like a signed-out visitor, so a `user` function sees only what anyone may see. That's right for tags, because anyone can read them. `privilege="system"` works, and the security check lists it for the app's owner to look at; return only what everyone may see.
+- `ctx().base_url` is the app's address without a `/` at the end, like `https://plants.superfect.app`.
+- Return `None` to keep the tags from `web/index.html`, or a dict with any of these keys (a key set to `None` or `""` is left out):
+
+| key | sets | rules |
+|---|---|---|
+| `title` | `<title>`, `og:title`, `twitter:title` | text, cut to 120 characters |
+| `description` | `<meta name="description">`, `og:description`, `twitter:description` | text, cut to 300 characters |
+| `image` | `og:image`, `twitter:image`, and `twitter:card` as `summary_large_image` | an address (see below) |
+| `image_alt` | `og:image:alt`, `twitter:image:alt` | text, cut to 300 characters |
+| `type` | `og:type` | `website` (the default), `article`, `profile`, `book`, `video.other` or `music.song` |
+| `canonical` | `<link rel="canonical">`, `og:url` | an address on the app's address; without it, the page's own address with no query string, or none when `noindex` is `True` |
+| `noindex` | `<meta name="robots" content="noindex">` | `True` keeps the page out of search results |
+| `data` | `<script type="application/ld+json">` | structured data (schema.org) as a dict or list, up to 8 KB as JSON |
+
+- Addresses are full addresses, or paths like `/share/plant-42.png` that the platform completes with `ctx().base_url`, at most 2,048 characters. They start with `https://`; `http://` works only when the app's own address starts with `http://`, as in a local test setup like `http://plants.localhost:8091`. A `canonical` must be on the app's address. An `image` must be on the app's address or its `superfect.app` address, or come from the app's storage: a `type: media` field that anyone may see, even signed out, on that record, or a public file from `storage`. Media addresses normally last a few minutes; in `image` the platform makes them last 1 day. A picture that should show in search results belongs in a public file, whose address keeps working.
+- `data` is used as you return it, only made safe to put in a page; dates become ISO 8601 text and ids become text. Write full addresses in it with `ctx().base_url`. Describe only what's really on the page, with true facts: no made-up ratings or reviews.
+- The platform puts the tags into the page's `<head>`, replacing the same tags from `web/index.html`. Tags you don't set stay as they are. `data` is the exception: it's added next to any structured data already in `web/index.html`, so keep only what's true of every page there, like the app's name.
+- A key that breaks its rule (a wrong type, an address on another site) is left out and the others are used. `./superfect page` shows what was left out and why (see "Trying the app out › Page info"), and `./superfect logs` gets a line.
+- It must answer within 1 second, so keep it to a quick read or two. If it's slower or fails, the page gets the tags from `web/index.html`. The tags for an address are reused for up to a minute.
+- It runs only while the app is awake. Asking for a page never wakes the app: while it's asleep, pages get the tags from `web/index.html`.
+- On a preview, every page also gets `noindex`, and no canonical.
+
+```python
+@page_info("/plants/<plant_id>")
+def plant_page(plant_id):
+    plant = db.plants.get(plant_id)
+    if plant is None:
+        return {"title": "Plant not found", "noindex": True}
+    return {"title": f"{plant['name']} · Plant Pal", "description": plant.get("about"),
+            "image": plant.get("photo"), "image_alt": f"Photo of {plant['name']}"}
+```
+
+### @sitemap
+
+Lists the pages search engines should find. The platform serves the list as `/sitemap.xml` and names it in `/robots.txt`.
+
+```python
+@sitemap
+def pages():
+    plants = db.plants.find(sort=[["_created", -1]], limit=100)
+    return ["/", "/about"] + [{"path": f"/plants/{plant['_id']}", "updated": plant["_created"]} for plant in plants]
+```
+
+- Return a list of paths, like `"/about"`, or dicts with `path` and `updated` (a datetime: when the page last changed). Up to 5,000 entries; any past that are left out, and so are paths under the API paths, `/_dev` or `/_sf`. The platform writes the full addresses with `ctx().base_url`. `db` returns at most 100 records at a time; page through them for more (see "Data › Reading").
+- One `@sitemap` per app. It runs like `@page_info`: no viewer, `privilege="user"` unless you set it, and the same `ctx().base_url`. List only public pages.
+- It must answer within 10 seconds. The list is reused for up to 10 minutes.
+- It runs only while the app is awake, and asking for `/sitemap.xml` never wakes the app. While the app is asleep, search engines get the last list if the platform has one, or are asked to come back later.
+- `/robots.txt`: if `web/public/` has none, the platform serves one that lets search engines in everywhere and names the sitemap. If yours has no `Sitemap:` line, the platform adds `Sitemap: <app address>/sitemap.xml` to it.
+- With `@sitemap`, a `sitemap.xml` in `web/public/` is used only while the app is asleep and the platform has no last list.
 
 ### channel
 
@@ -572,11 +677,11 @@ A channel is `<name>:<id>`, like `chat:<garden id>`. The id is any text up to 64
 Handlers, all optional, each run as the person joining or sending:
 
 - `@<channel>.authorize def f(channel_id)`: return `True` to let them in.
-- `@<channel>.on_join def f(channel_id)`: whatever it returns is sent to the joiner as `state`. Raise an error to refuse the join. While it runs, the joiner isn't in `members` yet.
-- `@<channel>.on_publish def f(channel_id, data)`: return the message to send (you can change it), `None` to drop it quietly, or raise an error to tell the sender why.
+- `@<channel>.on_join def f(channel_id)`: whatever it returns is sent to the joiner as `state`. Raise an error to refuse the join; a refused joiner gets nothing from the channel. It runs before the joiner shows in `members` and before others get `member_joined`, so keep it to a few data calls.
+- `@<channel>.on_publish def f(channel_id, data)`: return the message to send (you can change it), `None` to reject it (the sender gets `rejected`), or raise an error to tell the sender why.
 - `@<channel>.on_leave def f(channel_id, reason)`: `reason` is `"leave"`, `"disconnect"` or `"removed"`. It runs after they've gone; it can't be refused, and isn't guaranteed if a server crashes.
 
-People stay in a channel only while they could still join it. With `authorize="can_read:<resource>"`, the platform checks again within seconds when the record changes or is deleted, and when records behind an audience the resource uses change (someone leaves a group, a block is added). Whoever can't read the record anymore is removed: they get `{op: "left", channel, reason: "removed"}` and `on_leave` runs with `"removed"`. An `@<channel>.authorize` function doesn't rerun by itself: after a change that should remove people, call `realtime.recheck("<name>:<id>")` and it runs again for everyone in that channel. When someone's session ends (signing out everywhere, a password change, a suspended or deleted account), their connection closes.
+People stay in a channel only while they could still join it. With `authorize="can_read:<resource>"`, the platform checks again within seconds when the record changes or is deleted, when records behind an audience the resource uses change (someone leaves a group, a block is added), and about once a minute in any case. Whoever can't read the record anymore is removed: they get `{op: "left", channel, reason: "removed"}` and `on_leave` runs with `"removed"`. The periodic check skips your `@<channel>.authorize` function. If you also use `can_read`, a change notice or a resync can run your function again after the built-in check passes. When your own rules change, call `realtime.recheck("<name>:<id>")` to check everyone in the channel. When someone's session ends (signing out everywhere, a password change, a suspended or deleted account), their connection closes. `on_leave` still runs, in channels and rooms alike, but its `db` and other service calls fail with `errors.Unauthorized`, whatever its `privilege`: cleanup that must happen anyway also belongs in a `sessions_ended` hook.
 
 Every message goes through `on_publish`, so keep it quick. For fast streams, give the channel a `publish_schema` and no `on_publish`: the shape is checked without running your code. Channel names are lowercase letters, digits and `_`; `user` is taken by the platform.
 
@@ -647,7 +752,7 @@ Methods you can define, all optional:
 - `on_input(self, player, data)`: one checked input. Inputs are queued and applied in the order they arrived, right before the next tick. Raise an error to tell that player something is wrong; the room carries on.
 - `tick(self, dt)`: advance the game by `dt` seconds (`1 / tick_rate`).
 - `snapshot(self, player)`: what this player sees; `self.state` by default. Return only what they may know. At most 16 KB per snapshot.
-- `on_leave(self, player, reason)`: `reason` is `"leave"`, `"disconnect"` or `"kicked"`.
+- `on_leave(self, player, reason)`: `reason` is `"leave"`, `"disconnect"`, `"kicked"` or `"removed"`.
 - `on_end(self, result)`: the room is ending; save results here.
 
 What a room has:
@@ -666,8 +771,9 @@ How a room behaves:
 - A room's methods are called one at a time, so you never need locks. Each one must return quickly: a slow `tick` delays the whole match and is reported in the logs.
 - State lives in the room's memory for as long as the match runs. It's gone when the room ends, so save anything you want to keep in `on_end`.
 - `on_join`, `authorize`, `on_input` and `on_leave` run as that player (their access rules apply to `db`); `on_create`, `tick`, `snapshot` and `on_end` run as the room, with only `privilege="system"` reaching beyond public data.
+- Players stay in a room only while they could still join it. With `authorize="can_read:<resource>"`, it's checked again as for channels: within seconds when the record or an audience behind it changes, and about once a minute in any case. A player who can't read the record anymore is removed: they get `room_left` with reason `removed`, the others get `player_left`, and `on_leave` runs with `"removed"`. An `authorize` method doesn't rerun.
 - An exception other than `superfect.errors.*` ends the room with reason `crashed`; players get `room_ended` and the traceback is in the logs.
-- A match keeps running the version of your code it started with. After you deploy, new matches use the new code and matches already running finish on the old one, so a deploy never interrupts a game.
+- A match runs on the version it started with. By default, publishing retires older versions and can interrupt those matches. To let them finish, keep older versions running when you publish.
 
 ### ctx()
 
@@ -683,6 +789,7 @@ The current call's context:
 - `remaining()`: seconds left before the deadline.
 - `signed_in_at`: in a route, when the viewer last signed in with a password, Google or a two-factor code (UTC; refreshing tokens doesn't count), otherwise `None`.
 - `recently_signed_in(minutes=10)`: whether that was within the last `minutes`, by the real clock (test clocks don't move it). Use it to guard sensitive routes: refuse with `errors.Forbidden(..., reason="reauth_required")`, and have the frontend sign the person in again, then retry.
+- `base_url`: in `@page_info` and `@sitemap`, the app's address without a `/` at the end: its own domain once that's connected (`https://plants.example.com`), otherwise its Superfect address (`https://plants.superfect.app`). On a preview it's the preview's address, and in dev the dev address. `None` in other functions.
 
 ### privilege
 
@@ -692,9 +799,10 @@ The current call's context:
 ### Limits
 
 - Requests and replies: 1 MB.
-- Route and webhook timeout: 10 s by default, 30 s at most. Hooks: 5 s.
+- Route and webhook timeout: 10 s by default, 30 s at most. Hooks: 5 s. `@page_info`: 1 s. `@sitemap`: 10 s.
 - Functions calling the API that calls functions: 3 levels at most.
 - New records: 60 a minute and 1000 an hour per person for each resource unless the resource sets `limits` (see "Project files › resources").
+- Upload links: 60 an hour per person for each resource from `media-upload-url`, and another 60 from `storage.upload_url`. Past that, both answer 429 `rate_limited`. If the rate limiter is unavailable, `storage.upload_url` can still issue links.
 - Rooms: 30 ticks a second, 64 players, 60 inputs a second per player, 1 KB per input, 16 KB per snapshot, 6 hours per match.
 
 ## Part 5: Data
@@ -777,6 +885,13 @@ upload = storage.upload_url("plants", "photo", "image/jpeg", 120_000)
 
 The viewer uploads with `PUT upload_url`, then saves `key` in the media field. Types and size come from the field's `types` and `max_bytes`.
 
+```python
+links = storage.read_urls("plants", [plant["_id"] for plant in plants], ["photo"])
+# [{"photo": "https://..."}, {"photo": ""}], in the order of the ids
+```
+
+`system` functions read media fields as stored keys, not links. `storage.read_urls(resource, ids, fields)` gives short-lived links for what up to 100 records hold in those media fields now. A record that doesn't exist, an empty field, or a key that isn't an upload for this resource and the record's owner gives `""`. A field that isn't a media field raises `Invalid`. `user` functions already get links when they read records, so the call raises `Forbidden` for them.
+
 ### realtime
 
 ```python
@@ -842,11 +957,11 @@ users.has_two_factor(user_id)     # True when they turned on two-factor sign-in
 users.email_verified(user_id)     # True once they confirmed their email address
 ```
 
-`email_verified` turns `True` when the person opens the verification link, resets their password from an email, or signs in with Google (which confirmed the address already). Use it to hold back actions that cost you money or reach other people, such as sending invitations, until the address is confirmed: refuse with `errors.Forbidden(..., reason="email_unverified")` and point them to the verification email (`POST /auth/email/verify/request` sends a new one).
+`email_verified` turns `True` when the person opens the verification link, resets their password from an email, or creates a new account with a verified Google email. Linking Google to an existing account does not verify the app email. Use it to hold back actions that cost you money or reach other people, such as sending invitations, until the address is confirmed: refuse with `errors.Forbidden(..., reason="email_unverified")` and point them to the verification email (`POST /auth/email/verify/request` sends a new one).
 
-`has_two_factor` is `False` when the `two_factor` feature is off. Use it to require two-factor sign-in for sensitive roles, such as admins: refuse with `errors.Forbidden(..., reason="two_factor_required")` and point them to the setup screen.
+`has_two_factor` is `True` for everyone who needs a code to sign in, also after the `two_factor` feature is turned off. Use it to require two-factor sign-in for sensitive roles, such as admins: refuse with `errors.Forbidden(..., reason="two_factor_required")` and point them to the setup screen.
 
-`notify` needs the `notifications` feature. `notify` creates an in-app notification, sends web push when push is on, and includes it in email digests. A notification has `title`, `message`, `link` (a path in your app, like `/plants/123`, or `null`), `dismissed` and `_created`. While one with the same title and message is still showing (not dismissed), `notify` returns that one instead of adding another.
+`notify` needs the `notifications` feature. `notify` creates an in-app notification, sends web push when push is on, and includes it in email digests. A notification has `title`, `message`, `link` (a path in your app, like `/plants/123`, or `null`), `dismissed` and `_created`. While one with the same title and message is still showing (not dismissed), `notify` returns its notification ID. Otherwise it returns the new notification ID.
 
 ### config
 
@@ -867,6 +982,8 @@ secrets.get("OPTIONAL_KEY", "")   # default when it hasn't been set
 ```
 
 Only names listed under `secrets` in superfect.yaml are available; any other name raises `NotFound` with reason `unknown_secret`. Values are set in the Superfect dashboard and never appear in your code's environment, so call `secrets.get` inside your functions (not at import time). A value is cached for a minute. Never log a secret or return it from a route.
+
+Ask for keys with only the rights the work needs (a restricted key where the service offers one), never an admin key or one that can make other keys. This goes for the app's secrets and for the keys the person gives you in Keys for the AI: whoever holds a key, you included, can do everything it allows.
 
 `secrets.get` returns `None` (or the default) while a secret hasn't been set. When a route can't work without it, raise `errors.Unavailable` with a message the person can act on, like `raise errors.Unavailable("Payments aren't set up yet", reason="payments_not_set_up")`.
 
@@ -897,7 +1014,7 @@ Your `functions/` run on Superfect's servers in a locked-down Python environment
 - **Files:** the code folder is read-only. `/tmp` is writable scratch space (64 MB), emptied whenever the platform restarts your code; nothing in it can be run as a program. Keep files people upload in media fields (see "Services › storage").
 - **Network:** only the hosts listed under `egress`, over `https://` (port 443) or plain `http://` (see "Project files › Outside services"). Everything else is refused, including other machines on Superfect's network.
 - **Secrets:** only with `superfect.secrets.get(...)`, inside a function. They are never in environment variables.
-- **Resources:** 512 MB of memory and one CPU for the whole app's code; a limited number of processes and threads. Routes stop after their `timeout` (10 s by default, 30 s at most), `before_*` hooks after 5 s.
+- **Resources:** 512 MB of memory and one CPU for the whole app's code; a limited number of processes and threads. Routes have a deadline of 10 s by default and 30 s at most. Hooks have 5 s. The SDK rejects late results and the runtime refuses new API calls under the expired grant. Code already running can continue, and earlier changes can still take effect. Use `ctx().remaining()` to stop work in time.
 - **Time:** use `ctx().now`, never `datetime.now()`, so test clocks work (see "Trying the app out").
 
 ### Rules for reliable code
@@ -906,7 +1023,7 @@ Your `functions/` run on Superfect's servers in a locked-down Python environment
 - **Do nothing at import time** beyond defining functions and constants: no `db`, `secrets`, `config` or network calls at the top of a module. Modules are imported when the app is built, where none of those are available, and the build fails.
 - **No background threads or loops.** Work that outlives a request goes in a `@task`; recurring work in a `@job`; a game loop in a `@room`, which runs the loop for you.
 - **Rooms are the exception to "no state in memory":** a room keeps its match in memory while it runs, and only there (see "Functions › @room").
-- **Make background work safe to repeat.** `after_*` hooks, tasks and jobs may run more than once. Use `ctx().event_id`, `insert_once` or `claim` to do something only once.
+- **Make background work safe to repeat.** Hooks and tasks keep the same `ctx().event_id` on retry. Each scheduled job attempt gets a new ID. For jobs, use a stable key for the work itself with `insert_once` or `claim`.
 - **Check before acting for someone.** A `privilege="system"` function can touch anyone's records: check `ctx().viewer` yourself first.
 - **Never log or return secrets, tokens or other people's private fields.** Logs are visible in the Superfect dashboard.
 
@@ -992,6 +1109,7 @@ Every error the frontend sees has this shape:
 | `bad_response` | a route returned something that doesn't match its `response` schema, or a hook returned invalid changes (including a media key that isn't an upload for the record's owner) |
 | `function_failed` | your code raised an unexpected exception (500); in dev and preview the traceback is in `details` |
 | `sandbox_unavailable`, `sandbox_busy`, `runtime_unavailable`, `unavailable` | the platform is restarting or overloaded; retry |
+| `waking` | 503: the app was asleep and is starting, which can take about 2 minutes. Wait the `Retry-After` seconds and try again; show a calm "Starting up" note, not an error |
 | `server_error` | 500: something failed on the platform's side; retry, and if it keeps happening the details are in the logs |
 
 ## Part 9: HTTP API
@@ -1002,7 +1120,7 @@ What your frontend calls. Send `Authorization: Bearer <access_token>` when signe
 
 | call | body | notes |
 |---|---|---|
-| `POST /auth/signup` | `email, password, first_name?, last_name?` | 201 with tokens; at most 5 an hour per email (429) |
+| `POST /auth/signup` | `email, password, first_name?, last_name?` | 201 with tokens or 202 `check_email` when email confirmation comes first. At most 5 an hour per email (429) |
 | `POST /auth/login` | `email, password` | `access_token` (15 min), `refresh_token` (30 days); at most 5 tries a minute from one address (429 `rate_limited`). After 10 wrong passwords or two-factor codes in an hour for one email, from any addresses, browsers that haven't signed in to it before get 429 `sign_in_paused`, even with the right password, until that hour is up or the password is reset. Browsers that have signed in to it before keep working, with 10 wrong tries an hour each |
 | `POST /auth/token/refresh` | `refresh_token` | new pair; the old refresh token stops working |
 | `POST /auth/logout` | `refresh_token` | |
@@ -1013,6 +1131,8 @@ What your frontend calls. Send `Authorization: Bearer <access_token>` when signe
 | `POST /auth/email/verify/request` | | emails a new verification link; at most 3 an hour per account (429 `rate_limited`) |
 | `POST /auth/email/verify/confirm` | `token` | |
 | `GET /auth/oauth/google` | | starts Google sign-in (see below) |
+| `POST /auth/oauth/google/connect` | | signed in within 10 minutes → `{url}`. Open it in this browser to choose a Google account |
+| `POST /auth/oauth/google/remove` | | signed in within 10 minutes → `{ok: true}`. Removing Google signs you out everywhere. Without a way to sign in by password, 422 `no_password` |
 | `POST /auth/oauth/google/exchange` | `pickup` | tokens, like login |
 | `POST /auth/two-factor/verify` | `challenge, code` | finishes a sign-in that asked for a code (see below); wrong codes count with wrong passwords towards `sign_in_paused` |
 | `POST /auth/account/delete` | `password` (or `confirm: "DELETE"` for Google accounts, within 10 minutes of signing in, otherwise 403 `reauth_required`; refreshing tokens doesn't count) | `{ok: true, finished}`: the person is signed out everywhere and can't sign in again at once; applies `on_user_delete` and removes the profile picture and uploads. `finished` is `false` when part of that is still running; the platform finishes it in the background, so show "Your account is deleted" either way |
@@ -1025,7 +1145,7 @@ Every successful sign-in (password, Google, email link or two-factor code), sign
 
 Tokens come back as `{access_token, refresh_token, token_type: "Bearer", ...}`. Refresh the access token before it expires; when a refresh fails with 401, the person has to sign in again.
 
-Signing out everywhere, changing or resetting the password, turning two-factor sign-in on or off, and the owner turning it off for them, suspending them or deleting the account end all of the person's sessions at once: their access tokens stop working straight away (401 `unauthorized`), their refresh tokens stop working, and their realtime connections close with code 4001 within seconds. It also removes their push subscriptions, so a device that was signed out stops getting alerts; a page that's still signed in (the one that changed the password gets new tokens) should subscribe again when it loads.
+Signing out everywhere, changing or resetting the password, turning two-factor sign-in on or off, and the owner turning it off for them, suspending them or deleting the account end all of the person's sessions at once: their access tokens stop working straight away (401 `unauthorized`), their refresh tokens stop working, and their realtime connections close with code 4001 within seconds. Unused reset links, Google sign-ins waiting for their pickup and sign-ins waiting for a two-factor code stop working too (401 `bad_token` or `challenge_expired`), and a sign-in that was being checked at that moment gets 401 `unauthorized`: sign in again. It also removes their push subscriptions, so a device that was signed out stops getting alerts; a page that's still signed in (the one that changed the password gets new tokens) should subscribe again when it loads.
 
 #### Two-factor sign-in
 
@@ -1036,12 +1156,14 @@ With the `two_factor` feature, each person can protect their account with an aut
 | `GET /auth/two-factor` | | `{enabled, recovery_codes_left}` |
 | `POST /auth/two-factor/setup` | | `{secret, otpauth_url}`: show `otpauth_url` as a QR code and `secret` as text to type in |
 | `POST /auth/two-factor/enable` | `code` | `{enabled: true, recovery_codes: [10 codes], access_token, refresh_token}`: show the codes once and ask the person to save them |
-| `POST /auth/two-factor/disable` | `code` (from the app, or a recovery code) | `{enabled: false, access_token, refresh_token}` |
+| `POST /auth/two-factor/disable` | `code` (from the app, or a recovery code) | `{enabled: false, access_token, refresh_token}`. If already disabled, returns only `{enabled: false}`. |
 | `POST /auth/two-factor/recovery-codes` | `code` (from the app) | `{recovery_codes}`: new codes; the old ones stop working |
 
 `setup`, `enable`, `disable` and `recovery-codes` need a sign-in from the last 10 minutes (refreshing tokens doesn't count). Otherwise they answer `403` with reason `reauth_required`: sign the person in again, then retry. Turning two-factor sign-in on or off signs the person out everywhere, this tab included, and returns new tokens: save them in place of the old ones.
 
 Once it's on, `POST /auth/login`, `POST /auth/oauth/google/exchange` and `POST /auth/email/verify/confirm` answer `{two_factor_required: true, challenge}` instead of tokens. Ask for the 6-digit code from the app (or a recovery code, such as `k7mp-4qxz`) and send `POST /auth/two-factor/verify` with `challenge` and `code` to get the tokens. A challenge lasts 5 minutes and allows 5 tries; after `challenge_expired`, start the sign-in again. Each app code works once, and each recovery code works once.
+
+Turning the `two_factor` feature off later only stops people from turning it on (`setup` and `enable` answer 404). Everyone who already turned it on still needs their code to sign in, and can still see it, turn it off and get new recovery codes, so keep those screens.
 
 Draw the QR code in the browser with a library such as `qrcode`; never send the secret anywhere else. Someone who lost both their phone and their recovery codes has to ask the app's owner, who can turn it off for them from the Superfect dashboard.
 
@@ -1051,15 +1173,18 @@ Links in emails and the end of Google sign-in land on these frontend pages:
 
 | page | gets | then call |
 |---|---|---|
-| `/verify-email?token=` | the link from the verification email | `POST /auth/email/verify/confirm` with `token`. A link that finishes a sign-up works only in the browser where they signed up; elsewhere it answers 403 `other_browser`: say "Open this link in the browser where you signed up" |
-| `/password-reset?token=` | the link from the reset email | `POST /auth/password/reset` with `token` and the new `password` |
+| `/verify-email?token=` | the link from the verification email | `POST /auth/email/verify/confirm` with `token`. A link that finishes a sign-up works only in the browser where they signed up; elsewhere it answers 403 `other_browser`: say "Open this link in the browser where you signed up". It normally signs them in with the password they chose. A completed password reset for a pending sign-up voids the verification link. If a still-valid confirmation returns only `{ok: true}`, send them to sign in |
+| `/password-reset?token=` | the link from the reset email | `POST /auth/password/reset` with `token` and `new_password` |
 | `/auth/callback?pickup=` | the end of Google sign-in | `POST /auth/oauth/google/exchange` with `pickup` (valid for a minute, once, and only in the browser that started it: elsewhere 403 `other_browser`) |
-| `/auth/callback?error=` | Google sign-in failed: `google_failed`, `missing_email`, `google_email_unverified`, `account_unavailable`, `account_exists_unverified`, `google_account_mismatch` | show a message |
+| `/auth/callback?error=` | Google sign-in failed: `google_failed`, `missing_email`, `google_email_unverified`, `account_unavailable`, `account_exists_unverified`, `google_account_mismatch`, `google_link_needed`, `other_browser` | show a message |
+| `/auth/callback?connected=google` | Google was connected | return to the account page |
 | `/settings/notifications` | the link in digest emails | show the email settings below |
 
 Start Google sign-in by sending the browser to `GET /auth/oauth/google` (a full page load, not `fetch`).
 
-Google sign-in remembers each person's Google account itself, not just its email address. Changing the address at Google keeps their access, and a different Google account with the same email address ends with `google_account_mismatch` ("This email belongs to an account linked to another Google account: sign in with that one, or with your password"). The first Google sign-in with the email of an account that has a password links Google to it, but only if that account's email was confirmed; otherwise it ends with `account_exists_unverified`.
+Google sign-in remembers the Google account even if its address changes. A different Google account with the same address gets `google_account_mismatch`. A new account counts as confirmed if Google verified the address. To link an existing account automatically, its email must already be confirmed (`account_exists_unverified` otherwise) and Google must verify and run that mailbox (gmail.com, googlemail.com or a matching hosted domain). The link is made only after the pickup and any two-factor code.
+
+For `google_link_needed`, say “Sign in with your password, then connect Google from your account page.” Use the person's own `google_connected` field to offer Connect Google or Remove Google there. Call the matching route above and ask them to sign in again for `reauth_required`. Superfect emails them when a link changes. A password reset removes a link unless Google ran and verified the account's own mailbox when it was linked.
 
 Google sign-ins and sign-up links from emails are tied to the browser that started them, so nobody can sign someone else's browser in to their own account. Starting them sets an HttpOnly cookie, `__Host-sf_signin` (`sf_signin`, sent only to `/auth/`, over plain http), that lasts as long as a verification link, and finishing them needs it. Your frontend does nothing extra as long as the pages and the API share one address (they do on Superfect), so `fetch` sends the cookie. `google_failed` also covers a Google sign-in that came back to a different browser, or one that blocks cookies.
 
@@ -1076,6 +1201,8 @@ For a resource `plants` with all methods:
 | `PUT /api/v1/plants/<id>` | replace; send header `If-Match: <_etag>`; fields only the server writes and fields nobody reads keep their values |
 | `DELETE /api/v1/plants/<id>` | send header `If-Match: <_etag>` |
 | `POST /api/v1/plants/action/media-upload-url` | `field, content_type, content_length` → `upload_url, key` |
+
+A method the resource leaves out answers 405 `not_allowed`, and so does `media-upload-url` when `methods` has none of create, update and replace; your functions can still make upload links with `storage.upload_url`.
 
 Lists come back as `{"_items": [...], "_meta": {"page", "max_results", "total"}}`; `max_results` is at most 50 (default 25). Records carry `_id`, `_created`, `_updated`, `_etag` and the fields you may see. `where` uses the same filters and operators as `db.find` (see "Data › Reading"), on fields you can read; anything else is 400 `invalid_filter`; `sort` is a field name, with `-` for newest first. `?projection=` isn't supported (400); every record comes back with the fields you may see.
 
@@ -1095,7 +1222,7 @@ With `shared_views: true`, other people's records are read here, showing only th
 | `PATCH /api/v1/users/<id>` | update your profile (`If-Match`) |
 | `GET /api/v1/users/<id>/profile` | someone's public profile |
 | `GET /api/v1/users/is-username-available?u=` | needs `public_profiles` |
-| `POST /api/v1/users/<id>/action/gen-profile-pic-upload-url` | `content_type` (`image/jpeg` or `image/png`), `content_length` (up to 5 MB) → `upload_url, public_url, method, headers`; upload with `PUT`, then `PATCH` your profile with `profile_picture_url: public_url` |
+| `POST /api/v1/users/<id>/action/gen-profile-pic-upload-url` | `content_type` (`image/jpeg` or `image/png`), `content_length` (up to 5 MB) → `upload_url, public_url, method, headers`; upload with `PUT`, then `PATCH` your profile with `profile_picture_url: public_url`. At most 60 an hour per person (429 `rate_limited`) |
 | `POST /api/v1/users/<id>/action/delete-profile-picture` | |
 | `GET /api/v1/settings` | your settings (one record) |
 | `PATCH /api/v1/settings/<id>` | change `language` (`en fr es de it pt ru zh ja ko`) or `notifications: {email_frequency: never\|daily\|weekly\|monthly, email_content: [activity, marketing]}` (`If-Match`) |
@@ -1144,7 +1271,7 @@ ws.send(JSON.stringify({op: "publish", channel: `chat:${gardenId}`, data: {text:
 | `release` | `{release}`: a new version of the app is live; reload when convenient (see "HTTP API › Releases") |
 | `error` | `{code, ref?, message?, details?, room?}`; `code` is a reason from "Errors › Reasons the platform returns" or one of `unknown_channel`, `forbidden`, `not_joined`, `read_only`, `too_many_channels`, `too_large`, `rejected`, `rate_limited`, `bad_message`, `unknown_op`, or a room error below |
 
-`ref` is anything you choose (text or a number, up to 64 characters); it comes back on the reply so you can match them up. Messages for a channel can arrive just before its `joined` reply. Each person's own `user:<their id>` channel is built in: join it to get `realtime.push_to_user` events as `message`s whose `data` is `{event, data}` (`push_to_user(id, "plant_thirsty", {...})` arrives as `data: {event: "plant_thirsty", data: {...}}`), and each new notification as the event `notification` with `data: {id, title, message, link}`. Limits: 10 channels and one room per connection; 120 messages a second per connection in all, and each channel's `rate` (20 by default) and `max_bytes` (4 KB by default); a room's `input_rate`. The socket closes with code 4001 when the session ends, within seconds of signing out everywhere or a password change; refresh the tokens before you reconnect and join again (a failed refresh means they have to sign in again).
+`ref` is anything you choose (text or a number, up to 64 characters); it comes back on the reply so you can match them up. Messages for a channel can arrive just before its `joined` reply. Each person's own `user:<their id>` channel is built in: join it to get `realtime.push_to_user` events as `message`s whose `data` is `{event, data}` (`push_to_user(id, "plant_thirsty", {...})` arrives as `data: {event: "plant_thirsty", data: {...}}`), and each new notification as the event `notification` with `data: {id, title, message, link}`. Each connection allows one room and up to 10 channels by default. Room inputs have their own limit, the room's `input_rate`. Other messages share a default limit of 120 per second per connection. Each channel also has a `rate` (20 by default) and `max_bytes` (4 KB by default). The socket closes with code 4001 when the session ends, within seconds of signing out everywhere or a password change; refresh the tokens before you reconnect and join again (a failed refresh means they have to sign in again).
 
 #### Rooms
 
@@ -1166,7 +1293,7 @@ ws.send(JSON.stringify({op: "input", room: `duel:${matchId}`, seq: 1, data: {tur
 | `snapshot` | `{room, tick, ack, data}`: `data` is `snapshot(player)` for you; `ack` is the last `seq` of yours that the server has applied (or `null`). Snapshots may be skipped when your connection is slow; only the newest matters. |
 | `room_event` | `{room, name, data}` from `broadcast` or `send` |
 | `player_joined`, `player_left` | `{room, player: {id, username}}`, plus `reason` when leaving |
-| `room_left` | `{room, reason}`: you left, or were removed (`kicked` or your own reason from `kick`; `replaced` when you joined the same room from another tab) |
+| `room_left` | `{room, reason}`: you left, or were removed (`kicked` or your own reason from `kick`; `replaced` when you joined the same room from another tab; `removed` when you can't join the room anymore) |
 | `room_ended` | `{room, result, reason}`: `ended` (the game called `end`), `empty`, `time_limit`, `crashed`, or `server_error` (try joining again) |
 
 Errors about a room carry `room`. After `room_ended` or `room_left` you can join another room on the same connection.
@@ -1183,10 +1310,10 @@ Every deploy is a release with a name like `r12`. Superfect gives the frontend i
 fetch(url, {headers: {"X-Release": SUPERFECT_RELEASE, ...}})
 ```
 
-- The backend keeps answering a page that is still on an older release the way that release expects, until the page reloads.
+- By default, publishing over a live release retires earlier releases right away. If the owner turns off immediate retirement, the previous backend can keep serving older pages while a signed-in person has used that release in the last hour, for up to a day. Once that backend stops, an older page may reach the live backend instead.
 - Every response carries the live release in its `X-Release` header. When it differs from yours, a newer version is out; reload when it won't interrupt the person.
 - Realtime connections get `{op: "release", release}` when a new release goes live.
-- Once no signed-in person is left on an old release and its data has been cleaned up, requests from it get `426` with reason `update_required`. Reload the page right away.
+- A request from a retired release gets `426` with reason `update_required`. This can happen as soon as a release goes live. Reload the page right away.
 
 ### Errors
 
@@ -1205,9 +1332,16 @@ POST /_dev/users
 
 Every field is optional; a random email and password are made up when left out. The reply is `{user_id, email, password, username, access_token, refresh_token, token_type}`, so you can call the API as that person straight away with `Authorization: Bearer <access_token>`. No welcome email is sent. Make two users to check that one can't see or change the other's private records.
 
+```
+POST /_dev/seed
+{"resource": "plants", "id": "<record id>", "fields": {"verdict": "healthy", "photo": "plants/<owner id>/<32 hex digits>"}}
+```
+
+Sets text in a record's `write: system` and `type: media` fields, which the API never lets people change, so you can check who sees them. It takes only your own resources, only those fields and only an existing record; the reply is `{seeded: [field names]}`.
+
 ### The clock
 
-`ctx().now` and everything time-based on the platform (jobs, digests, expiring links) follow the app clock, which you can move in dev and preview:
+`ctx().now` and the checks for when a digest is due follow the app clock. You can move it in dev and preview. Moving it does not trigger scheduled jobs. Password reset and email verification links use real time.
 
 | call | |
 |---|---|
@@ -1226,6 +1360,15 @@ POST /_dev/jobs/<name>
 
 `<name>` is one of your `@job` functions, like `plants.thirsty_reminders`, or a built-in: `digests` (send the email digests that are due) or `migrations` (run pending migrations; see "Project files › migrations/"). The reply is `{name, result}`; a job that fails gives 500 `job_failed` with the error.
 
+### Page info
+
+```
+GET /_dev/page?path=/plants/42
+GET /_dev/page?sitemap=1
+```
+
+Runs your `@page_info` for that address the way the live app does, with `ctx().base_url` set to the dev address. The reply is `{found, info, dropped, tags}`: whether a pattern matched, what your function returned, each key that was left out with the reason, and the exact tags the page gets. With `sitemap=1` it runs your `@sitemap` instead: `info` is the list, `dropped` the entries left out, and `tags` the text of `/sitemap.xml`. A function that fails gives 500 `function_failed`. `./superfect page /plants/42` and `./superfect page --sitemap` print the same. `./superfect` and this file are replaced together each time the workspace starts, so a workspace that was already running when `page` was added gets it at its next start.
+
 ### Seeing what happened
 
 - Your `superfect.log` lines and every failure appear in the Superfect dashboard, with the function name and viewer.
@@ -1237,13 +1380,13 @@ POST /_dev/jobs/<name>
 Superfect checks every deploy automatically:
 
 - **The project files:** each problem is reported with the file and field to fix.
-- **Security:** it creates test users and records, then tries to read and change them as strangers and signed-out visitors, sends bad input to every route and room, tries to join rooms it shouldn't, and checks rate limits. Anything that shows private data or crashes holds the deploy back. The check runs without your app's secrets, so a route that answers with `errors.Unavailable` doesn't hold the deploy back: it's listed for the owner to look at.
+- **Security:** it creates test users and records (filling in `write: system` text and `type: media` fields with marker values through `POST /_dev/seed`), then tries to read and change them as strangers and signed-out visitors, sends bad input to every route and room, tries to join rooms it shouldn't, and checks rate limits. Anything that shows private data or crashes holds the deploy back. The check runs without your app's secrets, so a route that answers with `errors.Unavailable` doesn't hold the deploy back: it's listed for the owner to look at.
 - **Privacy:** a plain-language summary of who can see what goes to the app's owner.
 - **Updates to a live app:** see "Project files › Updating a live app".
 
 Each finding says what to change.
 
-Publishing runs the security and update checks on a preview: a private copy of the new version, never the live app. When the app is already live, the preview gets a copy of the live data in which everything that isn't public is replaced with made-up values that still fit your schema: text keeps its length and kind of characters, emails become `u…@example.com`, numbers keep their size and stay within `min` and `max`, and dates move a few days back. Fields whose names look personal (emails, phone numbers, names, addresses, birth dates and the like) are replaced even when they're public. Ids, owners, links between records, `allowed` choices, files and true/false values stay the same. A record that can't get made-up values that fit its rules is left out. Passwords, sign-in tokens and two-factor secrets are never copied. If the copy can't be made safely, the checks run on an empty database instead. The preview has no internet, no app secrets and sends no mail, and it's deleted when the checks end. So don't write startup code or migrations that depend on particular real values in the data.
+Publishing runs the security and update checks on a preview: a private copy of the new version, never the live app. When the app is already live, the preview gets a copy of the live data in which everything that isn't public (readable by everyone, even signed out; `signed_in` counts as private) is replaced with made-up values that still fit your schema: text keeps its length and kind of characters, emails become `u…@example.com`, numbers keep their size and stay within `min` and `max`, dates move a few days back, true/false values and `allowed` choices are picked at random, and private files get new names that lead nowhere. Fields whose names look personal (emails, phone numbers, names, addresses, birth dates and the like) are replaced even when they're public. Record ids and owners stay the same. Ids in private fields (`objectid` fields, fields with `data_relation`, and `…_id` fields holding a record id, like `friend_id`) get made-up ids too: the same id always gets the same made-up id, but it no longer leads to the real record. Other private values in `…_id` fields, such as a tax or passport number, are replaced like text. A record that can't get made-up values that fit its rules is left out. Passwords, sign-in tokens and two-factor secrets are never copied. If the copy can't be made safely, the checks run on an empty database instead. The preview has no internet, no app secrets and sends no mail, and it's deleted when the checks end. So don't write startup code or migrations that depend on particular real values in the data.
 
 ## Part 11: Worked example: a plant-watering app
 

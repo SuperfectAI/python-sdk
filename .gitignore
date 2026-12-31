@@ -18,3 +18,11 @@ venv/
 .idea/
 .vscode/
 .DS_Store
+*.swo
+*~
+*.bak
+*.orig
+*.rej
+Thumbs.db
+*.pem
+*.key

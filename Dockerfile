@@ -9,7 +9,8 @@ RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/supe
     && pip install --no-cache-dir --no-index --no-deps --no-build-isolation /opt/superfect/sdk \
     && pip uninstall -q -y hatch-requirements-txt hatchling pathspec pluggy setuptools tomlkit trove-classifiers
 
-COPY --from=project . /opt/project
+COPY --from=project --parents --exclude=**/__pycache__ --exclude=**/*.pyc --exclude=**/.* \
+    superfect.yam[l] requirement[s].txt function[s] resource[s] email[s] migration[s] /opt/project/
 RUN if [ -f /opt/project/requirements.txt ]; then pip install --no-cache-dir -r /opt/project/requirements.txt; fi
 RUN python -m superfect.runner manifest --functions /opt/project/functions > /opt/superfect/manifest.json
 

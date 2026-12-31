@@ -1,5 +1,7 @@
 from typing import Iterable, Optional
 
+from bson import ObjectId
+
 from superfect import rpc
 
 
@@ -15,5 +17,5 @@ def email_verified(user_id) -> bool:
     return bool(rpc.call("users.email_verified", user_id=user_id))
 
 
-def notify(user_id, title: str, message: str, link: Optional[str] = None) -> None:
-    rpc.call("users.notify", user_id=user_id, title=title, message=message, link=link)
+def notify(user_id, title: str, message: str, link: Optional[str] = None) -> ObjectId:
+    return rpc.call("users.notify", user_id=user_id, title=title, message=message, link=link)["id"]
